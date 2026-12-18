@@ -3,9 +3,9 @@ package rkmpp
 
 // Info 保存一次成功探测的库、设备与编解码会话结果，不包含凭据或媒体内容。
 type Info struct {
-	SOC           string // 设备树型号，用于自动启用白名单。
+	SOC           string // 设备树型号或 RKMPP_SOC 声明的型号。
 	LibraryPath   string // 实际加载的共享库路径。
-	LibrarySHA256 string // 共享库 SHA-256，库变更时使旧白名单失效。
+	LibrarySHA256 string // 共享库 SHA-256，供调用方识别版本，探测器不按指纹过滤。
 	APISize       uint32 // MppApi 结构体字节数。
 	APIVersion    uint32 // MppApi 版本。
 	DecodeHEVC    bool   // HEVC 解码会话是否实际创建成功。

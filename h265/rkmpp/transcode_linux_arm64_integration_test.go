@@ -13,9 +13,10 @@ import (
 	"unsafe"
 
 	"github.com/unitedrhino/video/h265/hevc"
+	"github.com/unitedrhino/video/h265/transcode"
 )
 
-// TestTranscoderFileIntegration 按单 slice 访问单元喂入真实素材；设置 RKMPP_INPUT/RKMPP_OUTPUT 后执行。
+// TestEncoderSyntheticIntegration 用合成的 NV12 图像验证硬件编码器，设置 RKMPP_ENCODER 后执行。
 func TestEncoderSyntheticIntegration(t *testing.T) {
 	if os.Getenv("RKMPP_ENCODER") != "1" {
 		t.Skip("set RKMPP_ENCODER=1 on the authorized RK3576 device")
@@ -38,10 +39,10 @@ func TestEncoderSyntheticIntegration(t *testing.T) {
 		t.Fatalf("frame buffer: %d", r)
 	}
 	ptr := b.bufferPointer(buf)
-	if ptr == 0 {
+	if ptr == nil {
 		t.Fatal("frame buffer is not CPU mapped")
 	}
-	clear(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), 1984*1088*3/2))
+	clear(unsafe.Slice(ptr, 1984*1088*3/2))
 	for i := int64(1); i <= 3; i++ {
 		var frame uintptr
 		if r := b.sym.frameInit(&frame); r != mppOK {
@@ -69,6 +70,7 @@ func TestEncoderSyntheticIntegration(t *testing.T) {
 	_ = b.putBuffer(buf)
 }
 
+// TestTranscoderFileIntegration 用单 slice 的 1080p 文件验证自动选择与硬件转码，回退软件也判失败。
 func TestTranscoderFileIntegration(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -100,11 +102,15 @@ func TestTranscoderFileIntegration(t *testing.T) {
 		}
 	}
 	nals := hevc.SplitAnnexB(data)
-	backend := New(Options{Width: 1920, Height: 1080, GOP: 60, QP: 28})
-	if err := backend.PrepareEncoder(1920, 1080); err != nil {
-		t.Fatalf("PrepareEncoder: %v", err)
+	selected, err := NewAuto(transcode.Options{GOP: 60, QP: 28}, 1920, 1080)
+	if err != nil {
+		t.Fatal(err)
 	}
-	defer backend.Discard()
+	defer selected.Discard()
+	backend, ok := selected.Stream.(*Transcoder)
+	if !ok {
+		t.Fatalf("NewAuto fell back to software: %v", selected.FallbackReason)
+	}
 	var output bytes.Buffer
 	var fed, produced int
 	var au []hevc.NALUnit
@@ -149,6 +155,12 @@ func TestTranscoderFileIntegration(t *testing.T) {
 		au = append(au, nal)
 		if nal.Type.IsVCL() {
 			hasVCL = true
+		}
+	}
+	// 文件恰好包含 limit 幅图片时，末尾没有下一个 VCL 触发提交。
+	if fed < limit && hasVCL {
+		if err := feed(); err != nil {
+			t.Fatalf("final FeedAU %d: %v", fed, err)
 		}
 	}
 	if fed < limit {

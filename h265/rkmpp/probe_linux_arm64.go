@@ -93,21 +93,24 @@ func runProbe() (Info, error) {
 	if ret := api.create(&ctx, &table); ret != mppOK || ctx == 0 || table == nil {
 		return info, fmt.Errorf("rkmpp: mpp_create failed: %d", ret)
 	}
+	// 函数表只在探测上下文存活时有效。检查结束后先归还该上下文，再试建双端会话。
 	if table.size != uint32(unsafe.Sizeof(mppAPI{})) {
+		size := table.size
 		_ = api.destroy(ctx)
-		return info, fmt.Errorf("rkmpp: MppApi size mismatch: got %d want %d", table.size, unsafe.Sizeof(mppAPI{}))
+		return info, fmt.Errorf("rkmpp: MppApi size mismatch: got %d want %d", size, unsafe.Sizeof(mppAPI{}))
 	}
 	info.APISize, info.APIVersion = table.size, table.version
 	if table.decodePut == 0 || table.decodeGet == 0 || table.encodePut == 0 || table.encodeGet == 0 || table.control == 0 {
 		_ = api.destroy(ctx)
 		return info, fmt.Errorf("rkmpp: MppApi function table incomplete")
 	}
+	if ret := api.destroy(ctx); ret != mppOK {
+		return info, fmt.Errorf("rkmpp: probe context destroy failed: %d", ret)
+	}
 	if ret := api.check(mppCtxDec, mppCodingHEVC); ret != mppOK {
-		_ = api.destroy(ctx)
 		return info, fmt.Errorf("rkmpp: HEVC decode unsupported: %d", ret)
 	}
 	if ret := api.check(mppCtxEnc, mppCodingAVC); ret != mppOK {
-		_ = api.destroy(ctx)
 		return info, fmt.Errorf("rkmpp: H264 encode unsupported: %d", ret)
 	}
 	info.DecodeHEVC, err = createSession(api, mppCtxDec, mppCodingHEVC)

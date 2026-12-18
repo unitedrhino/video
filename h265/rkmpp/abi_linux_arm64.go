@@ -23,27 +23,28 @@ type mppDataAPI struct {
 
 // mppSymbols 按真实头文件导出的符号声明会话、frame、packet 与 buffer 函数。
 type mppSymbols struct {
-	create             func(*uintptr, **mppAPI) int32
-	init               func(uintptr, int32, int32) int32
-	destroy            func(uintptr) int32
-	check              func(int32, int32) int32
-	malloc             func(uintptr) uintptr
-	free               func(uintptr)
+	create  func(*uintptr, **mppAPI) int32
+	init    func(uintptr, int32, int32) int32
+	destroy func(uintptr) int32
+	check   func(int32, int32) int32
+	// 原生字节缓冲直接绑定为 *byte，MPP 不透明句柄仍用 uintptr。
+	malloc             func(uintptr) *byte
+	free               func(*byte)
 	bufferGroupGet     func(*uintptr, int32, int32, uintptr, uintptr) int32
 	bufferGroupPut     func(uintptr) int32
 	bufferGroupUsage   func(uintptr) uintptr
 	bufferGet          func(uintptr, *uintptr, uintptr, uintptr, uintptr) int32
 	bufferPut          func(uintptr, uintptr) int32
-	bufferPtr          func(uintptr, uintptr) uintptr
+	bufferPtr          func(uintptr, uintptr) *byte
 	bufferIncRef       func(uintptr, uintptr) int32
-	packetInit         func(*uintptr, uintptr, uintptr) int32
+	packetInit         func(*uintptr, *byte, uintptr) int32
 	packetInitBuffer   func(*uintptr, uintptr) int32
 	packetDeinit       func(*uintptr) int32
 	packetSetPTS       func(uintptr, int64)
 	packetGetPTS       func(uintptr) int64
 	packetSetEOS       func(uintptr) int32
 	packetGetEOS       func(uintptr) uint32
-	packetPos          func(uintptr) uintptr
+	packetPos          func(uintptr) *byte
 	packetLength       func(uintptr) uintptr
 	packetIsEOI        func(uintptr) uint32
 	packetIsPartition  func(uintptr) uint32

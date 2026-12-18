@@ -67,7 +67,7 @@ type nativeBackend struct {
 	frameGroup     uintptr
 	encCfg         uintptr
 	ids            map[int64]frameIdentity
-	inputBuffers   map[int64]uintptr
+	inputBuffers   map[int64]*byte // 按输入序号持有原生缓冲，解码完成或丢弃会话后归还。
 	inputSizes     map[int64]uintptr
 	inputSeqByPTS  map[int64]int64
 	nextInputID    int64
@@ -92,7 +92,7 @@ type nativeBackend struct {
 // newBackend 创建经选项归一化的 ARM64 MPP 后端，并预留有界身份映射。
 func newBackend(opts Options) backend {
 	opts = opts.normalized()
-	b := &nativeBackend{opts: opts, w: opts.Width, h: opts.Height, nextEncodePTS: 1, ids: make(map[int64]frameIdentity), inputBuffers: make(map[int64]uintptr), inputSizes: make(map[int64]uintptr), inputSeqByPTS: make(map[int64]int64), encodeIDs: make(map[int64]int64), encFrames: make(map[int64]uintptr), decFrames: make(map[int64]uintptr), partial: make(map[int64][]byte)}
+	b := &nativeBackend{opts: opts, w: opts.Width, h: opts.Height, nextEncodePTS: 1, ids: make(map[int64]frameIdentity), inputBuffers: make(map[int64]*byte), inputSizes: make(map[int64]uintptr), inputSeqByPTS: make(map[int64]int64), encodeIDs: make(map[int64]int64), encFrames: make(map[int64]uintptr), decFrames: make(map[int64]uintptr), partial: make(map[int64][]byte)}
 	if (opts.Width == 0) != (opts.Height == 0) {
 		b.firstErr = errors.New("rkmpp: Width and Height must be set together")
 	} else if opts.Width != 0 {
@@ -593,7 +593,7 @@ func (b *nativeBackend) putBuffer(buf uintptr) int32 {
 }
 
 // bufferPointer 返回可由 CPU 访问的 MPP buffer 映射地址。
-func (b *nativeBackend) bufferPointer(buf uintptr) uintptr {
+func (b *nativeBackend) bufferPointer(buf uintptr) *byte {
 	caller, keepCaller := nativeString("rkmpp")
 	defer keepCaller()
 	return b.sym.bufferPtr(buf, caller)
@@ -609,10 +609,10 @@ func (b *nativeBackend) incBufferRef(buf uintptr) int32 {
 // submitPacket 复制 AU 至 libc 原生内存并提交，内存保留到对应解码输出后释放。
 func (b *nativeBackend) submitPacket(inputID, pts int64, data []byte) error {
 	ptr := b.sym.malloc(uintptr(len(data)))
-	if ptr == 0 {
+	if ptr == nil {
 		return errors.New("libc malloc for MPP input failed")
 	}
-	copy(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(data)), data)
+	copy(unsafe.Slice(ptr, len(data)), data)
 	var packet uintptr
 	if r := b.sym.packetInit(&packet, ptr, uintptr(len(data))); r < mppOK || packet == 0 {
 		b.sym.free(ptr)
@@ -638,9 +638,9 @@ func (b *nativeBackend) submitPacket(inputID, pts int64, data []byte) error {
 	return nil
 }
 
-// releaseInputBuffers 释放解码输出已消费完成的输入内存；PTS 上限按解码顺序推进。
-func (b *nativeBackend) releaseInputBuffers(maxPTS int64) {
-	maxID := b.inputSeqByPTS[maxPTS]
+// releaseInputBuffers 释放序号不超过 maxID 的原生输入。正常出图按 PTS 查到输入序号，
+// EOS 和 Discard 则直接传入最大序号，避免清理时依赖已经失效的 PTS 映射。
+func (b *nativeBackend) releaseInputBuffers(maxID int64) {
 	for id, ptr := range b.inputBuffers {
 		if id > maxID {
 			continue
@@ -792,7 +792,7 @@ func (b *nativeBackend) consumeFrame(frame uintptr) ([]transcode.TaggedAU, bool,
 			_ = b.sym.frameDeinit(&frame)
 		}
 	}()
-	b.releaseInputBuffers(b.sym.frameGetPTS(frame))
+	b.releaseInputBuffers(b.inputSeqByPTS[b.sym.frameGetPTS(frame)])
 	if b.sym.frameGetInfoChange(frame) != 0 {
 		w, h := int(b.sym.frameGetWidth(frame)), int(b.sym.frameGetHeight(frame))
 		if err := validateSize(w, h); err != nil {
@@ -923,8 +923,8 @@ func (b *nativeBackend) pollPackets() ([]transcode.TaggedAU, bool, error) {
 			return out, false, fmt.Errorf("%w: encoder identity PTS=%d", ErrIdentity, decoderPTS)
 		}
 		ptr, size := b.sym.packetPos(packet), int(b.sym.packetLength(packet))
-		if ptr != 0 && size > 0 {
-			b.partial[encodePTS] = append(b.partial[encodePTS], unsafe.Slice((*byte)(unsafe.Pointer(ptr)), size)...)
+		if ptr != nil && size > 0 {
+			b.partial[encodePTS] = append(b.partial[encodePTS], unsafe.Slice(ptr, size)...)
 		}
 		eoi := b.sym.packetIsEOI(packet) != 0 || b.sym.packetIsPartition(packet) == 0
 		if r := b.sym.packetDeinit(&packet); r < mppOK {
@@ -947,7 +947,7 @@ func (b *nativeBackend) pollPackets() ([]transcode.TaggedAU, bool, error) {
 // sendDecoderEOS 用官方 decode_put_packet 提交 EOS；队列满时先收割再重试。
 func (b *nativeBackend) sendDecoderEOS() ([]transcode.TaggedAU, error) {
 	var packet uintptr
-	if r := b.sym.packetInit(&packet, 0, 0); r < mppOK || packet == 0 {
+	if r := b.sym.packetInit(&packet, nil, 0); r < mppOK || packet == 0 {
 		return nil, fmt.Errorf("MPP EOS packet init unavailable: %d", r)
 	}
 	if r := b.sym.packetSetEOS(packet); r < mppOK {
