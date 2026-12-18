@@ -2,6 +2,7 @@ package hevc
 
 import (
 	"math/bits"
+	"unsafe"
 )
 
 const numSbCoeff = 16
@@ -42,12 +43,42 @@ func lastSigCoeffCtx(log2Size, cIdx, binIdx int) int {
 
 func (c *cabac) lastSigCoeffPrefix(base, log2Size, cIdx int) int {
 	cMax := log2Size<<1 - 1
-
 	v := 0
-	for v < cMax && c.decodeBin(base+lastSigCoeffCtx(log2Size, cIdx, v)) != 0 {
+	low, crng := c.low, c.rng
+	var ctx int
+	var shift uint
+	if cIdx == 0 {
+		shift = uint((log2Size + 1) >> 2)
+		ctx = base + 3*(log2Size-2) + (log2Size-1)>>2
+	} else {
+		ctx = base + 15
+		shift = uint(log2Size - 2)
+	}
+	for v < cMax {
+		sp := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), (ctx + v>>shift)))
+		s := *sp
+		next := binNext[crng>>6&3][s]
+		lps := next & 0xff
+		rr := crng - lps
+		mask := uint32(int32(rr<<(cabacBits+1)-low) >> 31)
+		low -= rr << (cabacBits + 1) & mask
+		crng = rr + (lps-rr)&mask
+		*sp = uint8(next >> (8 + mask&7) & 0x7f)
+		shift := renormShift[crng&511]
+		crng <<= shift
+		low <<= shift
+		if low&cabacMask == 0 {
+			c.low = low
+			c.refillShifted()
+			low = c.low
+		}
+		bin := uint32(int32(s)^int32(mask)) & 1
+		if bin == 0 {
+			break
+		}
 		v++
 	}
-
+	c.low, c.rng = low, crng
 	return v
 }
 
@@ -387,6 +418,7 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 			}
 		}
 
+		low, crng := c.low, c.rng
 		for k := start; k >= 0; k-- {
 			if k == 0 && inferSbDcSig && sigBits&^1 == 0 {
 				// DC 推断：扫描序 k=0 且已编码位（bits 1..15）全零时，
@@ -396,10 +428,29 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 				continue
 			}
 
-			if c.decodeBin(ctxSignificantCoeffFlag+ctxScan[k]) != 0 {
+			sp := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxSignificantCoeffFlag+ctxScan[k]))
+			s := *sp
+			next := binNext[crng>>6&3][s]
+			lps := next & 0xff
+			rr := crng - lps
+			mask := uint32(int32(rr<<(cabacBits+1)-low) >> 31)
+			low -= rr << (cabacBits + 1) & mask
+			crng = rr + (lps-rr)&mask
+			*sp = uint8(next >> (8 + mask&7) & 0x7f)
+			shift := renormShift[crng&511]
+			crng <<= shift
+			low <<= shift
+			if low&cabacMask == 0 {
+				c.low = low
+				c.refillShifted()
+				low = c.low
+			}
+			bin := uint32(int32(s)^int32(mask)) & 1
+			if bin != 0 {
 				sigBits |= uint16(1) << uint(k)
 			}
 		}
+		c.low, c.rng = low, crng
 
 		decodeSubBlockLevels(c, s, p, coef, b, sbScan[i], sigBits,
 			i, scanIdx, n, statCoeff, &st)
@@ -481,6 +532,7 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 		ctxBase += 16
 	}
 
+	low, crng := c.low, c.rng
 	for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
 		if numGreater1 >= 8 {
 			break
@@ -488,7 +540,26 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 		k := 15 - bits.TrailingZeros16(r)
 
 		ctx := ctxBase + min(3, greater1Ctx)
-		g1 := c.decodeBin(ctxCoeffAbsLevelGreater1Flag+ctx) != 0
+
+		sp := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxCoeffAbsLevelGreater1Flag+ctx))
+		s := *sp
+		next := binNext[crng>>6&3][s]
+		lps := next & 0xff
+		rr := crng - lps
+		mask := uint32(int32(rr<<(cabacBits+1)-low) >> 31)
+		low -= rr << (cabacBits + 1) & mask
+		crng = rr + (lps-rr)&mask
+		*sp = uint8(next >> (8 + mask&7) & 0x7f)
+		shift := renormShift[crng&511]
+		crng <<= shift
+		low <<= shift
+		if low&cabacMask == 0 {
+			c.low = low
+			c.refillShifted()
+			low = c.low
+		}
+		bin := uint32(int32(s)^int32(mask)) & 1
+		g1 := bin != 0
 		if g1 {
 			g1Bits |= uint16(1) << uint(numGreater1)
 		}
@@ -507,6 +578,7 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 			greater1Ctx++
 		}
 	}
+	c.low, c.rng = low, crng
 
 	var greater2 bool
 
