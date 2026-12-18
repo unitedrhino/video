@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // 本文件裁剪自 github.com/shibukawa/hwmediacodec v0.6.0（Apache-2.0，详见 h265/vaapi/NOTICE.md），
 // import 路径已重写为本模块 internal/hwva 下；相对路径 hwva_test.go。
 // hwva_test.go 验证 hwva 包在无 libva/无渲染节点环境下的行为：Probe、
