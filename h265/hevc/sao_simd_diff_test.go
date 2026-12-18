@@ -120,3 +120,37 @@ func TestSAOSIMD8FallbackPaths(t *testing.T) {
 		t.Fatal("maxV!=255 不应走 SIMD")
 	}
 }
+
+// TestSAOSIMD8LongSliceTail 验证行切片比 n 更长时,主循环与标量尾部只处理前 n 个样本,
+// 不越界改写后续像素(正是此前整链 SHA 漂移的根因)。
+func TestSAOSIMD8LongSliceTail(t *testing.T) {
+	for _, n := range []int{1, 7, 15, 16, 17, 31, 33} {
+		for _, kind := range []string{"band", "edge"} {
+			src := make([]uint8, n+37)
+			na := make([]uint8, n+37)
+			nb := make([]uint8, n+37)
+			for i := range src {
+				src[i] = uint8(i*73 + 11)
+				na[i] = uint8(i*29 + 5)
+				nb[i] = uint8(i*97 + 3)
+			}
+			wantDst := make([]uint8, n+37)
+			gotDst := make([]uint8, n+37)
+			for i := range wantDst {
+				wantDst[i] = uint8(i*41 + 7)
+				gotDst[i] = wantDst[i]
+			}
+			off := [4]int32{9, 5, -7, -11}
+			if kind == "band" {
+				saoBandRowScalar8(wantDst[:n], src[:n], 13, &off, 3, 255)
+				saoBandRowSIMD8(gotDst, src, n, 13, &off, 3, 255)
+			} else {
+				saoEdgeRowScalar8(wantDst[:n], src[:n], na, nb, &off, 255)
+				saoEdgeRowSIMD8(gotDst, src, na, nb, n, &off, 255)
+			}
+			if !slices.Equal(gotDst, wantDst) {
+				t.Fatalf("%s n=%d long-slice tail/overwrite mismatch: got=%v want=%v", kind, n, gotDst, wantDst)
+			}
+		}
+	}
+}

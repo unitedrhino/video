@@ -15,11 +15,11 @@ import "simd/archsimd"
 
 // SAO SIMD 常量向量:band 判定与 16 位钳位上限。
 var (
-	saoK0    = [16]uint16{}
-	saoK1    = [16]uint16{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}
-	saoK2    = [16]uint16{2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}
-	saoK3    = [16]uint16{3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}
-	saoB31   = [16]uint16{31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31}
+	saoK0   = [16]uint16{}
+	saoK1   = [16]uint16{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}
+	saoK2   = [16]uint16{2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}
+	saoK3   = [16]uint16{3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3}
+	saoB31  = [16]uint16{31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31}
 	saoC255 = [16]uint16{255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255}
 )
 
@@ -135,7 +135,7 @@ func saoBandRowSIMD8(dst, src []uint8, n, band int, offset *[4]int32, shift int,
 
 	// 行切片是平面尾部视图,长度只保证覆盖 n 个样本;固定 16 字节
 	// 读按 n、写按 len(dst) 收尾,行尾残段交标量。
-	m := min(n, len(dst))
+	m := min(n, len(dst), len(src))
 	x := 0
 	for ; x+16 <= m; x += 16 {
 		v := archsimd.LoadUint8x16(src[x : x+16]).ExtendToUint16()
@@ -158,11 +158,14 @@ func saoBandRowSIMD8(dst, src []uint8, n, band int, offset *[4]int32, shift int,
 		// 未命中 band 的样本保持源值。
 		out = v.Merge(out, k.Greater(ks[3])).Min(c255)
 
-		out.SaturateToUint8().Store(dst[x:x+16])
+		out.SaturateToUint8().Store(dst[x : x+16])
 	}
 
 	if x < n {
-		saoBandRowScalar8(dst[x:], src[x:min(x+n, len(src))], band, offset, shift, maxV)
+		end := min(n, len(dst), len(src))
+		if x < end {
+			saoBandRowScalar8(dst[x:end], src[x:end], band, offset, shift, maxV)
+		}
 	}
 }
 
@@ -203,7 +206,7 @@ func saoEdgeRowSIMD8(dst, src, na, nb []uint8, n int, offset *[4]int32, maxV int
 
 	// 行切片只保证 n 个样本可用,固定 16 字节读以源/邻居/写侧最短
 	// 切片收尾,避免行尾越界;残段交标量逐像素。
-	m := min(n, len(dst), len(na), len(nb))
+	m := min(n, len(dst), len(src), len(na), len(nb))
 
 	x := 0
 	for ; x+16 <= m; x += 16 {
@@ -223,11 +226,13 @@ func saoEdgeRowSIMD8(dst, src, na, nb []uint8, n int, offset *[4]int32, maxV int
 		out = v.SubSaturated(offs[3]).Merge(out, gtA.And(gtB))
 		out = out.Min(c255)
 
-		out.SaturateToUint8().Store(dst[x:x+16])
+		out.SaturateToUint8().Store(dst[x : x+16])
 	}
 
 	if x < n {
-		saoEdgeRowScalar8(dst[x:], src[x:min(x+n, len(src))], na[x:min(x+n, len(na))],
-			nb[x:min(x+n, len(nb))], offset, maxV)
+		end := min(n, len(dst), len(src), len(na), len(nb))
+		if x < end {
+			saoEdgeRowScalar8(dst[x:end], src[x:end], na[x:end], nb[x:end], offset, maxV)
+		}
 	}
 }
