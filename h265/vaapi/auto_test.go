@@ -83,7 +83,7 @@ func TestNewAutoFallsBackToSoftware(t *testing.T) {
 		t.Fatalf("expected software backend, got %T", tc.Stream)
 	}
 	if _, ok := tc.Stream.(*Transcoder); ok {
-		t.Fatal("must not select unimplemented hardware backend")
+		t.Fatal("must not select hardware backend when probe failed")
 	}
 	data, err := os.ReadFile("../hevc/testdata/flat64.h265")
 	if err != nil {
@@ -120,8 +120,11 @@ func TestNewAutoLazyInitialization(t *testing.T) {
 	}
 }
 
-// TestHardwareBackendNotImplemented 确认探测占位后端在预分配时明确报未实现，可被回退逻辑识别。
-func TestHardwareBackendNotImplemented(t *testing.T) {
+// TestHardwareBackendWithoutDevice 验证无可用设备时硬件预分配明确返回 ErrUnsupported，
+// 并确认关闭后实例拒绝复用。
+func TestHardwareBackendWithoutDevice(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("VAAPI_DRM_DEVICE", filepath.Join(dir, "missing"))
 	hw := New(Options{})
 	err := hw.PrepareEncoder(64, 64)
 	if !errors.Is(err, ErrUnsupported) {
@@ -131,7 +134,7 @@ func TestHardwareBackendNotImplemented(t *testing.T) {
 		t.Fatalf("FeedAU error=%v", err)
 	}
 	if hw.AsyncCompletion() != nil {
-		t.Fatal("hardware placeholder must not provide completion channel")
+		t.Fatal("hardware backend must not provide completion channel")
 	}
 	if err := hw.Discard(); err != nil {
 		t.Fatalf("Discard: %v", err)

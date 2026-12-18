@@ -1,6 +1,5 @@
 // 文件说明：定义 VA-API 后端与纯 Go 回退共用的 Stream 接口、自动选择与公共配置。
-// 本期仅交付 Probe 探测与 NewAuto 自动回退骨架；硬件 HEVC→H.264 转码流由下一阶段接入，
-// 届时仅替换 backend 实现而不改变本文件声明的任何公开接口。
+// Probe 验证 libva/DRM 能力，NewAuto 在可用时选择硬件转码并支持失败回退纯 Go。
 package vaapi
 
 import (
@@ -16,10 +15,12 @@ var (
 	ErrUnsupported = errors.New("vaapi: hardware transcode unsupported")
 	// ErrClosed 表示实例已被 Discard 释放，重复 Discard 返回 nil。
 	ErrClosed = errors.New("vaapi: transcoder closed")
+	// ErrIdentity 表示输出丢失、重复或返回了未知的帧身份/标签。
+	ErrIdentity = errors.New("vaapi: invalid frame identity")
 )
 
 // Options 控制硬件转码目标；零值让首个解码帧确定尺寸，并使用 GOP=60、QP=28、4Mbps。
-// 本期硬件路径尚未实现转码流，字段与 rkmpp 保持一致以便下一阶段无缝接入。
+// 字段与 rkmpp 保持一致；VA-API 当前使用固定 QP 模式，Bitrate 保留兼容。
 type Options struct {
 	// Width 为期望输出帧宽；零值时 PrepareEncoder 决定宽度。
 	Width int
@@ -76,7 +77,6 @@ type AutoTranscoder struct {
 // 两个尺寸均为零时仅探测，实例延迟至输入时初始化。此时晚到的初始化错误与运行错误
 // 一样交给调用方，从下个完整随机访问点重建参考链。仅在无法创建可用后端时返回错误。
 // VA-API 使用 opts 的 GOP 和 QP（零值为 60 和 28），软件回退使用完整的 transcode.Options。
-// 本期硬件转码流尚未实现：探测成功也会因初始化失败回退软件，FallbackReason 会说明原因。
 func NewAuto(opts transcode.Options, width, height int) (*AutoTranscoder, error) {
 	if _, err := Probe(); err != nil {
 		return softwareFallback(opts, width, height, err)

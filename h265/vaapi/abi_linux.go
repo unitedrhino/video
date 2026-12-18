@@ -36,6 +36,8 @@ type boundVA struct {
 	terminate     func(dpy uintptr) int32
 	errorStr      func(status int32) string
 	queryVendor   func(dpy uintptr) string
+	setInfoCB     func(dpy uintptr, callback uintptr, userContext uintptr) uintptr
+	setErrorCB    func(dpy uintptr, callback uintptr, userContext uintptr) uintptr
 
 	maxNumProfiles  func(dpy uintptr) int32
 	maxNumEntrypts  func(dpy uintptr) int32
@@ -79,6 +81,13 @@ func bindVA(vaHandle, drmHandle uintptr) (boundVA, error) {
 			return b, fmt.Errorf("vaapi: missing ABI symbol %s", item.name)
 		}
 		purego.RegisterFunc(item.fn, addr)
+	}
+	// 消息回调为 libva 2.x 可选导出；存在时安装空回调，避免库直接向 stderr 打印。
+	if addr, err := purego.Dlsym(vaHandle, "vaSetInfoCallback"); err == nil {
+		purego.RegisterFunc(&b.setInfoCB, addr)
+	}
+	if addr, err := purego.Dlsym(vaHandle, "vaSetErrorCallback"); err == nil {
+		purego.RegisterFunc(&b.setErrorCB, addr)
 	}
 	return b, nil
 }

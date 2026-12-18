@@ -21,7 +21,29 @@ var (
 	probeOnce sync.Once
 	probeInfo Info
 	probeErr  error
+
+	callbackOnce sync.Once
+	probeInfoCB  uintptr
+	probeErrCB   uintptr
 )
+
+// probeIgnoreInfo/Error 与 libva 的 VAInfoCallback/VAErrorCallback 参数一致；
+// 探测期间静默库日志，失败信息由 VAStatus 返回码与脱敏文案提供。
+func probeIgnoreInfo(uintptr, *byte) uintptr  { return 0 }
+func probeIgnoreError(uintptr, *byte) uintptr { return 0 }
+
+// installProbeCallbacks 在 vaInitialize 前安装空回调，个别版本缺少回调符号时静默跳过。
+func installProbeCallbacks(va boundVA, dpy uintptr) {
+	if va.setInfoCB == nil || va.setErrorCB == nil {
+		return
+	}
+	callbackOnce.Do(func() {
+		probeInfoCB = purego.NewCallback(probeIgnoreInfo)
+		probeErrCB = purego.NewCallback(probeIgnoreError)
+	})
+	va.setInfoCB(dpy, probeInfoCB, 0)
+	va.setErrorCB(dpy, probeErrCB, 0)
+}
 
 // vaGetDisplayDRM 的 libva-drm 原型：VADisplay vaGetDisplayDRM(int fd)。
 // libva 以 RTLD_GLOBAL 加载，使后续打开的 vaGetDisplayDRM 等接口共享同一份全局状态。
@@ -32,9 +54,12 @@ const (
 	renderGlob = "/dev/dri/renderD*"
 )
 
-// probe 缓存进程级结果；环境变量 VAAPI_DRM_DEVICE 变更后不会重新探测，
-// 与 rkmpp 相同以首次结果为准，需要重试须重启进程。
+// probe 缓存默认发现结果；显式 VAAPI_DRM_DEVICE 指定设备时每次重新探测，
+// 便于容器/测试隔离设备并在不污染默认发现缓存的前提下验证回退。
 func probe() (Info, error) {
+	if strings.TrimSpace(os.Getenv("VAAPI_DRM_DEVICE")) != "" {
+		return runProbe()
+	}
 	probeOnce.Do(func() { probeInfo, probeErr = runProbe() })
 	return probeInfo, probeErr
 }
@@ -157,6 +182,7 @@ func probeDevice(info *Info, va boundVA, dev string) error {
 	if dpy == 0 {
 		return fmt.Errorf("vaapi: vaGetDisplayDRM failed on %s", dev)
 	}
+	installProbeCallbacks(va, dpy)
 	var major, minor int32
 	if st := va.initialize(dpy, &major, &minor); st != vaStatusSuccess {
 		_ = va.terminate(dpy)
@@ -228,8 +254,8 @@ func hasEntrypoint(va boundVA, dpy uintptr, profile, entrypoint int32) (bool, er
 	return false, nil
 }
 
-// createProbeSession 建立 config + 64x64 表面 + context 并立即全部销毁，
-// 用最小资源开销证明驱动能真实分配硬件会话，而不是只在能力表里列出入口。
+// createProbeSession 建立 config + 1920x1080 表面 + context 并立即全部销毁，
+// 使用验收目标分辨率证明驱动可真实分配会话，而不是只在能力表里列出入口。
 func createProbeSession(va boundVA, dpy uintptr, profile, entrypoint int32) error {
 	// attrib type 0 = VAConfigAttribRTFormat，声明会话使用 8bit 4:2:0 表面格式。
 	attrib := configAttrib{typ: 0, value: vaRTFormatYUV420}
@@ -237,7 +263,7 @@ func createProbeSession(va boundVA, dpy uintptr, profile, entrypoint int32) erro
 	if st := va.createConfig(dpy, profile, entrypoint, &attrib, 1, &config); st != vaStatusSuccess {
 		return va.vaStatusErr("vaCreateConfig", st)
 	}
-	const w, h = 64, 64
+	const w, h = 1920, 1080
 	var surfaces [1]uint32
 	if st := va.createSurfaces(dpy, vaRTFormatYUV420, w, h, &surfaces[0], 1, 0, 0); st != vaStatusSuccess {
 		_ = va.destroyConfig(dpy, config)
@@ -258,6 +284,12 @@ func createProbeSession(va boundVA, dpy uintptr, profile, entrypoint int32) erro
 
 // driverFromVendor 从厂商串提取驱动标识；无法识别时返回 unknown，只作展示用途。
 func driverFromVendor(vendor string) string {
+	lower := strings.ToLower(vendor)
+	for _, name := range []string{"radeonsi", "iris", "ihd", "i965", "nouveau", "r600", "virtio", "vpl"} {
+		if strings.Contains(lower, name) {
+			return name
+		}
+	}
 	fields := strings.Fields(vendor)
 	if len(fields) == 0 {
 		return "unknown"
