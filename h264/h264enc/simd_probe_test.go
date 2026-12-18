@@ -35,6 +35,7 @@ func simdSADBlock(a, b *uint8, stride uintptr, h int) uint64 {
 
 // BenchmarkSadAsmVsSimd 手写汇编 vs simd 包 SAD 性能对照。
 func BenchmarkSadAsmVsSimd(b *testing.B) {
+	requireProbeSIMD(b)
 	const stride = 32
 	a := make([]uint8, stride*20+16)
 	bb := make([]uint8, stride*20+16)
@@ -58,6 +59,7 @@ func BenchmarkSadAsmVsSimd(b *testing.B) {
 
 // TestSimdSADCorrect 验证 simd 包 SAD 与汇编数值一致。
 func TestSimdSADCorrect(t *testing.T) {
+	requireProbeSIMD(t)
 	const stride = 32
 	a := make([]uint8, stride*20+16)
 	bb := make([]uint8, stride*20+16)
@@ -72,16 +74,38 @@ func TestSimdSADCorrect(t *testing.T) {
 	}
 }
 
-// diagC 滤波系数广播向量(包级一次构建)。
+// 实验系数只在硬件支持时初始化，避免不运行实验的测试进程也触发非法指令。
 var (
-	probeC1   = archsimd.LoadInt16x8Array(&[8]int16{1, 1, 1, 1, 1, 1, 1, 1})
-	probeC5n  = archsimd.LoadInt16x8Array(&[8]int16{-5, -5, -5, -5, -5, -5, -5, -5})
-	probeC20  = archsimd.LoadInt16x8Array(&[8]int16{20, 20, 20, 20, 20, 20, 20, 20})
-	probeC16  = archsimd.LoadInt16x8Array(&[8]int16{16, 16, 16, 16, 16, 16, 16, 16})
-	probeC10  = archsimd.LoadUint16x8Array(&[8]uint16{5, 5, 5, 5, 5, 5, 5, 5})
-	probeZ16  = archsimd.LoadInt16x8Array(&[8]int16{})
-	probeM255 = archsimd.LoadInt16x8Array(&[8]int16{255, 255, 255, 255, 255, 255, 255, 255})
+	probeC1   archsimd.Int16x8
+	probeC5n  archsimd.Int16x8
+	probeC20  archsimd.Int16x8
+	probeC16  archsimd.Int16x8
+	probeC10  archsimd.Uint16x8
+	probeZ16  archsimd.Int16x8
+	probeM255 archsimd.Int16x8
 )
+
+// init 仅在可执行全部实验向量指令时构造系数。
+func init() {
+	if !archsimd.X86.AVX512() {
+		return
+	}
+	probeC1 = archsimd.LoadInt16x8Array(&[8]int16{1, 1, 1, 1, 1, 1, 1, 1})
+	probeC5n = archsimd.LoadInt16x8Array(&[8]int16{-5, -5, -5, -5, -5, -5, -5, -5})
+	probeC20 = archsimd.LoadInt16x8Array(&[8]int16{20, 20, 20, 20, 20, 20, 20, 20})
+	probeC16 = archsimd.LoadInt16x8Array(&[8]int16{16, 16, 16, 16, 16, 16, 16, 16})
+	probeC10 = archsimd.LoadUint16x8Array(&[8]uint16{5, 5, 5, 5, 5, 5, 5, 5})
+	probeZ16 = archsimd.LoadInt16x8Array(&[8]int16{})
+	probeM255 = archsimd.LoadInt16x8Array(&[8]int16{255, 255, 255, 255, 255, 255, 255, 255})
+}
+
+// requireProbeSIMD 跳过当前处理器无法执行的实验和基准，其他测试照常运行。
+func requireProbeSIMD(t testing.TB) {
+	t.Helper()
+	if !archsimd.X86.AVX512() {
+		t.Skip("实验使用 AVX-512，当前 CPU 或系统未启用该特性")
+	}
+}
 
 // w8 取行窗口内 8 像素的 int16 视图。
 func w8(row *[21]uint8, off int) archsimd.Int16x8 {
@@ -115,6 +139,7 @@ func simdHpelHor(row *[21]uint8, dst *[16]uint8) {
 
 // BenchmarkHpelAsmVsSimd 手写汇编 vs simd 包水平半像素性能对照。
 func BenchmarkHpelAsmVsSimd(b *testing.B) {
+	requireProbeSIMD(b)
 	var row [21]uint8
 	for i := range row {
 		row[i] = uint8(i * 11)
@@ -134,6 +159,7 @@ func BenchmarkHpelAsmVsSimd(b *testing.B) {
 
 // TestSimdHpelCorrect 验证 simd 包水平半像素与汇编数值一致。
 func TestSimdHpelCorrect(t *testing.T) {
+	requireProbeSIMD(t)
 	var row [21]uint8
 	for r := 0; r < 4; r++ {
 		for i := range row {

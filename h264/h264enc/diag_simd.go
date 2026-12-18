@@ -8,21 +8,39 @@ package h264enc
 
 import "simd/archsimd"
 
-// diagRow8 系数向量:包级初始化一次(修正版;此前在每段调用内重建,
-// 开销占比过大致 SIMD 路径负收益)
+// 系数向量只在运行环境支持这些指令时初始化，避免旧 CPU 在导入包时崩溃。
 var (
-	diagC15   = archsimd.LoadInt16x8Array(&[8]int16{1, -5, 1, -5, 1, -5, 1, -5})
+	diagC15   archsimd.Int16x8
+	diagC2020 archsimd.Int16x8
+	diagCm51  archsimd.Int16x8
+	diagShift archsimd.Uint32x4
+	diagRound archsimd.Int32x4
+	diagZero  archsimd.Int16x8
+	diagC255  archsimd.Int16x8
+)
+
+// init 在支持 AVX-512 的 CPU 上准备对角半像素滤波的常量向量。
+func init() {
+	if !archsimd.X86.AVX512() {
+		return
+	}
+	diagC15 = archsimd.LoadInt16x8Array(&[8]int16{1, -5, 1, -5, 1, -5, 1, -5})
 	diagC2020 = archsimd.LoadInt16x8Array(&[8]int16{20, 20, 20, 20, 20, 20, 20, 20})
-	diagCm51  = archsimd.LoadInt16x8Array(&[8]int16{-5, 1, -5, 1, -5, 1, -5, 1})
+	diagCm51 = archsimd.LoadInt16x8Array(&[8]int16{-5, 1, -5, 1, -5, 1, -5, 1})
 	diagShift = archsimd.LoadUint32x4Array(&[4]uint32{10, 10, 10, 10})
 	diagRound = archsimd.LoadInt32x4Array(&[4]int32{512, 512, 512, 512})
-	diagZero  = archsimd.LoadInt16x8Array(&[8]int16{})
-	diagC255  = archsimd.LoadInt16x8Array(&[8]int16{255, 255, 255, 255, 255, 255, 255, 255})
-)
+	diagZero = archsimd.LoadInt16x8Array(&[8]int16{})
+	diagC255 = archsimd.LoadInt16x8Array(&[8]int16{255, 255, 255, 255, 255, 255, 255, 255})
+}
 
 // diagRow8 对角半像素 8 像素段:s0..s5 为中间面 6 行各 8 像素的切片,
 // 输出 8 像素饱和字节到 dst。
 func diagRow8(s0, s1, s2, s3, s4, s5 []int16, dst []uint8) {
+	// 数值路径包含 AVX-512 指令，不满足特性时使用相同数值的标量实现。
+	if !archsimd.X86.AVX512() {
+		diagRow8Scalar(s0, s1, s2, s3, s4, s5, dst)
+		return
+	}
 	r0 := archsimd.LoadInt16x8Array((*[8]int16)(s0[0:8]))
 	r1 := archsimd.LoadInt16x8Array((*[8]int16)(s1[0:8]))
 	r2 := archsimd.LoadInt16x8Array((*[8]int16)(s2[0:8]))

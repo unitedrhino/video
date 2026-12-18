@@ -12,9 +12,5 @@ package h264enc
 // diagRow8 纯 Go 实现对角半像素 8 像素段:s0..s5 为中间面 6 行
 // 各取 8 像素的切片,输出 8 像素饱和字节到 dst。
 func diagRow8(s0, s1, s2, s3, s4, s5 []int16, dst []uint8) {
-	for x := 0; x < 8; x++ {
-		half := int(s0[x]) - 5*int(s1[x]) + 20*int(s2[x]) +
-			20*int(s3[x]) - 5*int(s4[x]) + int(s5[x])
-		dst[x] = byteclip((half + 512) >> 10)
-	}
+	diagRow8Scalar(s0, s1, s2, s3, s4, s5, dst)
 }

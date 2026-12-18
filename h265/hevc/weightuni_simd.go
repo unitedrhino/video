@@ -12,6 +12,11 @@ import "simd/archsimd"
 // weightUniRowSIMD8 处理一行:src 为该行 int16 输入(长度 w),
 // dst 为该行 uint8 输出(长度 w);weight/log2Wd/offset/maxV 为标量。
 func weightUniRowSIMD8(src []int16, dst []uint8, weight, log2Wd, offset, maxV int) {
+	// 此实现会生成 AVX-512 指令；不支持时保留普通 amd64 CPU 的可用性。
+	if !archsimd.X86.AVX512() {
+		weightUniRowScalar8(src, dst, weight, log2Wd, offset, maxV)
+		return
+	}
 	var ce, co [8]int16
 	for i := 0; i < 8; i += 2 {
 		ce[i], co[i+1] = int16(weight), int16(weight)
