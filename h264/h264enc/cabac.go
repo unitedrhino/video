@@ -135,34 +135,35 @@ func (c *cabacEncoder) encodeDecision(ctx int, bit bool) {
 		b = 1
 	}
 	lps := int(row & 0xff)
-	c.rng -= lps
+	rng := c.rng - lps
+	low := c.low
 	// bin 与 MPS 不同取 LPS 子区间;转移列按 bin 值选择,与原
 	// cabacTransition[st][b] 语义逐位一致(表列已按 mps 位交换)。
 	if b != uint32(st&1) {
-		c.low += c.rng
-		c.rng = lps
+		low += rng
+		rng = lps
 	}
-	// 提前装载重归一化打包表，避免状态字节写回阻塞该表读取调度。
-	pack := cabacRenormPack[c.rng&511]
+	// 局部量完成状态与区间更新，只在结束时一次写回，避免 struct 字段
+	// 因慢路径 inlined 存储而被编译器反复溢出/重载。
 	*sp = uint8(row >> (8 + 8*b))
-
-	// 内联 renorm:range 左移回 [256,511],low 与 queue 同步左移;
-	// rng>>3 恒 <64,cabacRenormShift 定长 64,掩码索引消除越界检查。
+	pack := cabacRenormPack[rng&511]
 	shift := int(pack & 7)
-	c.rng = int(pack >> 3)
-	c.low <<= uint(shift)
+	rng = int(pack >> 3)
+	low <<= uint(shift)
+	c.rng = rng
+	c.low = low
+
 	// 内联 putByte:queue 为负时本字节延后输出。
 	q := c.queue + shift
 	if q < 0 {
 		c.queue = q
 		return
 	}
-	out := c.low >> uint(q+10)
-	c.low &= cabacLowMask[(q+10)&31]
+	out := low >> uint(q+10)
+	c.low = low & cabacLowMask[(q+10)&31]
 	c.queue = q - 8
 	if out&0xff != 0xff {
-		// 非 0xFF 字节明确无挂起 carry,经内联展开的 emitByte 回写 carry
-		// 并把挂起的 0xFF 改写为 carry-1。
+		// 非 0xFF 字节明确无挂起 carry，回写 carry 并补写挂起的 0xFF。
 		c.emitByte(out)
 		return
 	}
@@ -195,6 +196,8 @@ func (c *cabacEncoder) Bypass(bit bool) {
 // encodeDecision/Bypass/putByte/Flush 的统一慢路径收敛点。
 // out&0xff==0xff 时仅计挂起;否则把 carry 回写前一字节,挂起的 0xFF
 // 统一改为 carry-1 后按序补写,最后追加本字节。
+//
+//go:noinline
 func (c *cabacEncoder) emitByte(out int) {
 	if out&0xff == 0xff {
 		c.outstanding++
