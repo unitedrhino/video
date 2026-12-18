@@ -18,10 +18,27 @@
 - 🎬 **纯 Go H.265/HEVC**：解码支持 8–16bit、4:2:0/4:2:2/4:4:4/单色、tiles、wavefront、PCM、无损、scaling lists 与 Range Extensions（明确拒绝的不支持工具会报错，不会静默解错）；JCT-VC HEVC v1 一致性套件逐字节对齐。编码器支持 8–12bit intra-only IDR、去块、SAO、wavefront 与 PCM 无损。
 - 🔁 **H.265→H.264 流式转码**：解码后自动归一为 H.264 编码器接受的 YUV420 8bit（高位深下变换、4:2:2/4:4:4 下采样、单色补中性色度、非 16 对齐尺寸裁剪），支持同步/带标签 `FeedTagged`、流水线与跨 Feed 异步编码、完成通知和丢弃取消。
 - 🖼️ **HEIC 编解码**：解码/编码 HEIC/HEIF 图像（含 alpha、grid、缩略图、Exif/XMP），与 `hevc` 共享 HEVC 码流实现。
-- ⚡ **RK3576 硬件转码后端**：Linux ARM64 上通过 PureGo 动态加载 Rockchip MPP 1.3.9，自动探测 SoC、库指纹与真实 HEVC 解码/H.264 编码会话，支持按帧身份返回 Tagged AU；硬件不可用时由调用方回退到纯 Go 软件转码。
+- ⚡ **RK3576 自动硬件加速**。用 [`rkmpp.NewAuto`](h265/rkmpp/auto.go) 创建转码器，在 Linux ARM64 上自动识别 RK3576，验证 MPP 的 HEVC 解码与 H.264 编码会话。探测失败或按指定尺寸初始化失败时自动使用纯 Go。
 - 🚀 **SIMD 与多平台**：`h265` 提供 amd64（AVX2/AVX-512）、arm64（NEON）、riscv64（RVV，`GORISCV64=rva23u64`）汇编；`h264enc` 提供 amd64/arm64 汇编优化；全部可用 `-tags noasm` 回退纯 Go。
 - 🔒 **零 cgo、零运行时进程依赖**：产品代码不调用 FFmpeg/外部进程；`rkmpp` 通过纯 Go 动态绑定加载系统 MPP 共享库，仍无需 cgo。
 - 🎵 **音视频联动**：配套纯 Go 音频编解码与流式转码库 [unitedrhino/audio](https://github.com/unitedrhino/audio)（G.711/G.722/G.726/LPCM/Opus/AAC-LC/LATM、重采样与 PTS），与本仓库视频能力共同组成联犀纯 Go 实时音视频底座。
+
+## H.265 → H.264 性能实测与 FFmpeg 对比
+
+**独立库复测**使用仓库自带的 720p 样本。在相同的 4 个逻辑 CPU 上各跑 4 轮，输出体积相差 0.86%。Go 和 FFmpeg/libx264 的实际耗时中位数分别为 3.856 秒和 2.654 秒，进程峰值内存中位数分别为 38.5 MiB 和 136.2 MiB。两边都解出了完整的 300 帧。
+
+下表还列出联犀迁出前的 1080p30 文件测试。每行使用同一平台、同一输入。CPU 时间累计各线程用时，输出大小和亮度 PSNR 的差值均以 FFmpeg 为基准。
+
+| 平台与帧数 | 转码路径 | 本库 CPU 时间 | FFmpeg CPU 时间 | 输出大小差 | Y-PSNR 差 |
+|---|---|---:|---:|---:|---:|
+| x86-64 KVM · 720p · 300 帧 | 独立库纯 Go，无 PGO | 6.412 秒 | 5.520 秒 | −0.86% | −0.333 dB |
+| x86-64 KVM · 1080p · 18,000 帧 | 纯 Go Main/CABAC + PGO | 344.16 秒 | 351.09 秒 | +2.91% | −0.472 dB |
+| RK3576 · 1080p · 300 帧 | 纯 Go Main/CABAC | 36.49 秒 | 46.33 秒 | +4.12% | +0.045 dB |
+| RK3576 · 1080p · 300 帧 | MPP 硬件 | 2.216 秒 | 46.328 秒 | +44.36% | 未可靠测量 |
+
+**10 分钟文件**的纯 Go 路径实际耗时 342.22 秒，CPU 时间比 FFmpeg 少约 2%。该次使用了 `avsvr` 的编码参数和 PGO 构建配置。**RK3576 硬件短测**实际耗时 3.971 秒，FFmpeg/libx264 为 7.244 秒，硬件输出更大，不能据此推断同画质性能。
+
+[查看完整压测、独立库复测和复现步骤](PERFORMANCE.md) · [查看 RK3576 自动选择示例](#rk3576-自动硬件加速)
 
 ## 包结构
 
@@ -32,7 +49,7 @@
 | `h265/hevc` | 纯 Go HEVC 解码器与 intra-only 编码器、Annex-B/HVCC/参数集工具、SIMD |
 | `h265/heic` | 纯 Go HEIC/HEIF 图像与图像序列解码/编码 |
 | `h265/transcode` | 纯 Go H.265→H.264 流式转码器（归一化、同步/流水线/异步编码、Tag/Meta） |
-| `h265/rkmpp` | Rockchip MPP 1.3.9 RK3576 硬件转码后端、ABI 探针与软件兼容 stub |
+| `h265/rkmpp` | `NewAuto` 自动选用 RK3576 MPP 或纯 Go，`Probe` 单独探测，`New` 仅使用硬件 |
 
 ## 快速上手
 
@@ -146,18 +163,49 @@ if err := t.Err(); err != nil {
 
 需要逐帧关联输入时使用 `FeedTagged`/`FeedAU`/`FlushTagged`；开启 `AsyncEncode` 时可通过 `TryReapTagged`/`AsyncCompletion` 非阻塞收割，最长只保留一个在途编码。
 
-### RK3576 MPP 硬件后端
+### RK3576 自动硬件加速
+
+从 `v0.2.0` 起，用 `rkmpp.NewAuto` 即可自动选择硬件或软件。传入流的实际显示宽高，让转码器在接收首帧前验证本路会话。`transcode.New` 始终使用纯 Go，`rkmpp.New` 始终请求硬件。
 
 ```go
-import "github.com/unitedrhino/video/h265/rkmpp"
+import (
+	"log"
 
-info, err := rkmpp.Probe() // 仅 Linux arm64 + RK3576 + MPP 1.3.9 白名单环境可用
-if err == nil {
-	_ = info // 检查 SOC、库指纹与 HEVC 解码/H.264 编码会话结果
+	"github.com/unitedrhino/video/h265/hevc"
+	"github.com/unitedrhino/video/h265/rkmpp"
+	"github.com/unitedrhino/video/h265/transcode"
+)
+
+// 输入为一段 1080p HEVC，每个元素是一个完整访问单元，首个关键帧带 VPS/SPS/PPS。
+func convert(aus [][]hevc.NALUnit, emit func([]transcode.TaggedAU) error) error {
+	tc, err := rkmpp.NewAuto(transcode.Options{GOP: 60, QP: 28, CABAC: true}, 1920, 1080)
+	if err != nil {
+		return err
+	}
+	defer tc.Discard()
+	if tc.FallbackReason != nil {
+		log.Printf("使用纯 Go，MPP 不可用的原因为 %v", tc.FallbackReason)
+	}
+	for i, au := range aus {
+		out, err := tc.FeedAU(au, uint64(i+1))
+		if err != nil {
+			return err
+		}
+		if err := emit(out); err != nil {
+			return err
+		}
+	}
+	tail := tc.FlushTagged()
+	if err := tc.Err(); err != nil {
+		return err
+	}
+	return emit(tail)
 }
 ```
 
-仅 Linux ARM64 且设备树（或 `RKMPP_SOC`）明确为 RK3576、加载的 `librockchip_mpp.so.1` 通过库指纹与真实双端会话探测时可用；其他平台或条件不满足时返回 `rkmpp.ErrUnsupported`，由调用方回退到 `h265/transcode` 纯 Go 转码。硬件集成测试需在授权设备上设置 `RKMPP_PROBE=1`/`RKMPP_ENCODER=1` 显式启用。
+- **识别设备**。Linux ARM64 默认读取 `/proc/device-tree/model`。仅在已确认是 RK3576 且容器无法读取设备树时才需设置 `RKMPP_SOC=RK3576`。这项声明不会跳过动态库、接口或真实编解码会话检查。其他型号和平台走软件。
+- **诊断选择**。`tc.FallbackReason == nil` 表示选中了 MPP。`rkmpp.Probe()` 可单独查询型号、动态库路径和 SHA-256。进程缓存首次探测结果，指纹仅供诊断。MPP 使用 GOP 和固定 QP，软件路径使用完整的 `transcode.Options`。
+- **交付与恢复**。每幅在途图片使用唯一标签，输出可能延迟或为空。宽高均为 `0` 时，初始化延迟到输入阶段。此时出现的初始化错误及运行中错误由调用方处理。直播服务应释放旧实例，从下一个带参数集的完整随机访问帧用 `transcode.New` 恢复。联犀 `avsvr` 已在 Worker 内处理这一过程。
 
 ## 能力矩阵
 
@@ -196,7 +244,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 - **`h264dec`**：仅 Baseline/CAVLC、I/P 帧，不支持 CABAC、B 帧、Main/High、SVC；帧边缘极端分数 MV 超出安全余量时可能产生边缘像素差异。
 - **`h264enc`**：仅 I/P 帧，不含 B 帧、High profile、SVC；`CABAC` 为 Main profile 可选路径。
 - **`hevc` 编码器**：仅 intra-only IDR，不做帧间预测；高位深/色度组合的已知上游限制见 `h265/doc.go`。
-- **`rkmpp`**：仅支持 Linux ARM64 RK3576 + MPP 1.3.9 白名单与 1080p HEVC→H.264 固定 QP 转码；不含 4K、10bit、4:2:2/4:4:4、动态分辨率。系统需提供 `librockchip_mpp.so.1` 与 `/dev/mpp_service`，仓库不打包该动态库；原生动态库崩溃或永久阻塞不在 Go 进程内恢复承诺内。
+- **`rkmpp`** 的硬件实测范围为 Linux ARM64、RK3576、MPP 1.3.9、1080p30、8-bit 4:2:0、固定 QP。系统须提供 MPP 共享库（如 `librockchip_mpp.so.1`）并允许访问 `/dev/mpp_service` 等设备节点。其他 RK 型号、4K、10-bit、4:2:2/4:4:4 和动态分辨率均不在支持范围内。原生库崩溃或永久阻塞无法在进程内自动恢复。
 - **纯 Go 性能**：`h265/transcode` 的吞吐取决于目标 CPU 与 `Options`；实时 1080p 场景请按目标设备实测选择 `CABAC`/`SliceCount`/`EncodeSpeed`/`AsyncEncode` 等参数。
 
 ## 依赖与致谢

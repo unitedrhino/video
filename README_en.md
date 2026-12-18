@@ -18,10 +18,27 @@ The code was extracted from UnitedRhino's `share/h264` and `share/h265` packages
 - **Pure-Go H.265/HEVC**: decoder supports 8–16 bit, 4:2:0/4:2:2/4:4:4/monochrome, tiles, wavefronts, PCM, lossless, scaling lists, and range extensions (unsupported tools are rejected rather than decoded incorrectly); byte-exact on the JCT-VC HEVC v1 conformance suite. Encoder supports 8–12 bit intra-only IDR, deblocking, SAO, wavefronts, and PCM lossless.
 - **H.265→H.264 streaming transcoder**: normalizes decoded pictures to YUV420 8-bit (bit-depth reduction, chroma downsampling, monochrome neutral chroma, non-16-aligned crop), with synchronous/tagged `FeedTagged`, intra-feed pipelining, cross-feed async encoding, completion notification, and discard/cancel.
 - **HEIC codec**: decodes/encodes HEIC/HEIF stills (alpha, grids, thumbnails, Exif/XMP) on top of the same HEVC bitstream implementation.
-- **RK3576 hardware transcode backend**: loads Rockchip MPP 1.3.9 on Linux ARM64 via PureGo, probes the SoC, library fingerprint, and real HEVC-decode/H.264-encode sessions, and supports tagged AUs; callers fall back to the pure-Go transcoder when hardware is unavailable.
+- **Automatic RK3576 acceleration**. [`rkmpp.NewAuto`](h265/rkmpp/auto.go) detects the RK3576 on Linux ARM64 and opens real HEVC decode and H.264 encode sessions to verify MPP support. If probing or initialization at the requested dimensions fails, it falls back to pure Go.
 - **SIMD and platforms**: `h265` ships amd64 (AVX2/AVX-512), arm64 (NEON), and riscv64 (RVV with `GORISCV64=rva23u64`) assembly; `h264enc` ships amd64/arm64 assembly optimization; everything falls back to pure Go with `-tags noasm`.
 - **No cgo, no runtime process dependency**: product code never invokes FFmpeg or external encoder processes; `rkmpp` uses pure-Go dynamic binding to load the system MPP shared library and still needs no cgo.
 - 🎵 **Audio/video pairing**: pair with [unitedrhino/audio](https://github.com/unitedrhino/audio), the pure-Go audio codec and streaming transcoding library (G.711/G.722/G.726/LPCM/Opus/AAC-LC/LATM, resampling and PTS), to build a complete pure-Go real-time audio/video stack for UnitedRhino.
+
+## H.265 → H.264 benchmarks vs FFmpeg
+
+**Standalone test** with the bundled 720p clip on four logical CPUs, four runs per encoder. The outputs differed in size by 0.86%. Median wall time was 3.856 s for Go and 2.654 s for FFmpeg/libx264. Median peak RSS was 38.5 MiB and 136.2 MiB, respectively. Both outputs decoded to all 300 frames.
+
+The table also includes 1080p30 file tests from before the library was extracted. Each row compares the same input on the same platform. CPU time sums work across threads. Size and luma PSNR deltas use FFmpeg as the reference.
+
+| Platform and frames | Video path | Library CPU time | FFmpeg CPU time | Output size Δ | Y-PSNR Δ |
+|---|---|---:|---:|---:|---:|
+| x86-64 KVM · 720p · 300 | Standalone pure Go, PGO off | 6.412 s | 5.520 s | −0.86% | −0.333 dB |
+| x86-64 KVM · 1080p · 18,000 | Pure Go Main/CABAC + PGO | 344.16 s | 351.09 s | +2.91% | −0.472 dB |
+| RK3576 · 1080p · 300 | Pure Go Main/CABAC | 36.49 s | 46.33 s | +4.12% | +0.045 dB |
+| RK3576 · 1080p · 300 | MPP hardware | 2.216 s | 46.328 s | +44.36% | Unreliable pairing |
+
+**The ten-minute file** took 342.22 s of wall time in pure Go, with about 2% less CPU time than FFmpeg. The build used the `avsvr` encoding settings and a profile for Go's profile-guided optimization (PGO). **The short RK3576 hardware run** took 3.971 s of wall time versus 7.244 s for FFmpeg/libx264. The larger hardware output and unmatched quality limit this comparison.
+
+[Results, standalone measurements and reproduction steps](PERFORMANCE.md) · [Automatic RK3576 acceleration](#automatic-rk3576-acceleration)
 
 ## Packages
 
@@ -32,7 +49,7 @@ The code was extracted from UnitedRhino's `share/h264` and `share/h265` packages
 | `h265/hevc` | Pure-Go HEVC decoder and intra-only encoder, Annex-B/HVCC/parameter-set helpers, SIMD |
 | `h265/heic` | Pure-Go HEIC/HEIF image and image-sequence decoder/encoder |
 | `h265/transcode` | Pure-Go H.265→H.264 streaming transcoder (normalization, sync/pipelined/async encoding, Tag/Meta) |
-| `h265/rkmpp` | Rockchip MPP 1.3.9 RK3576 hardware backend, ABI probe, and software-compatible stubs |
+| `h265/rkmpp` | `NewAuto` selects RK3576 MPP or pure Go, `Probe` checks availability, `New` requests hardware only |
 
 ## Quick start
 
@@ -144,18 +161,49 @@ if err := t.Err(); err != nil {
 
 Use `FeedTagged`/`FeedAU`/`FlushTagged` for per-picture metadata. With `AsyncEncode`, at most one encode stays in flight and can be harvested non-blockingly through `TryReapTagged`/`AsyncCompletion`.
 
-### RK3576 MPP hardware backend
+### Automatic RK3576 acceleration
+
+Starting with `v0.2.0`, `rkmpp.NewAuto` selects hardware or software for each stream. Pass the actual display dimensions to open the sessions before the first frame. `transcode.New` always uses pure Go. `rkmpp.New` always requests hardware.
 
 ```go
-import "github.com/unitedrhino/video/h265/rkmpp"
+import (
+	"log"
 
-info, err := rkmpp.Probe() // Linux arm64 + RK3576 + MPP 1.3.9 whitelist only
-if err == nil {
-	_ = info // SoC, library fingerprint, HEVC decode / H.264 encode sessions
+	"github.com/unitedrhino/video/h265/hevc"
+	"github.com/unitedrhino/video/h265/rkmpp"
+	"github.com/unitedrhino/video/h265/transcode"
+)
+
+// One complete HEVC access unit per element. Start with VPS/SPS/PPS and a 1080p keyframe.
+func convert(aus [][]hevc.NALUnit, emit func([]transcode.TaggedAU) error) error {
+	tc, err := rkmpp.NewAuto(transcode.Options{GOP: 60, QP: 28, CABAC: true}, 1920, 1080)
+	if err != nil {
+		return err
+	}
+	defer tc.Discard()
+	if tc.FallbackReason != nil {
+		log.Printf("Using pure Go because MPP is unavailable (%v)", tc.FallbackReason)
+	}
+	for i, au := range aus {
+		out, err := tc.FeedAU(au, uint64(i+1))
+		if err != nil {
+			return err
+		}
+		if err := emit(out); err != nil {
+			return err
+		}
+	}
+	tail := tc.FlushTagged()
+	if err := tc.Err(); err != nil {
+		return err
+	}
+	return emit(tail)
 }
 ```
 
-Available only on Linux ARM64 with an RK3576 SoC (device tree or `RKMPP_SOC`), a probed `librockchip_mpp.so.1` fingerprint, and working decode/encode sessions. Other platforms return `rkmpp.ErrUnsupported`; callers fall back to `h265/transcode`. Hardware integration tests require `RKMPP_PROBE=1`/`RKMPP_ENCODER=1` on an authorized RK3576 device.
+- **Detection**. On Linux ARM64 the probe reads `/proc/device-tree/model`. Set `RKMPP_SOC=RK3576` only in a container on a confirmed RK3576 with no access to the device tree. Library, API and session checks still run. Other platforms and models use software.
+- **Diagnostics**. `tc.FallbackReason == nil` indicates MPP selection. `rkmpp.Probe()` reports the SoC, library path and SHA-256. The process caches its first probe result. The hash is diagnostic only. MPP uses GOP and a fixed QP. The software backend uses the full `transcode.Options`.
+- **Output and recovery**. Use a unique tag per in-flight picture. Output may be delayed or empty. Setting both dimensions to `0` defers initialization until input arrives. Callers handle errors from deferred initialization and subsequent processing. A live service can discard the failed instance and restart with `transcode.New` at the next complete random access point with parameter sets. UnitedRhino's `avsvr` worker handles this recovery.
 
 ## Capability matrix
 
@@ -190,7 +238,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 - **`h264dec`**: Baseline/CAVLC I/P only; no CABAC, B frames, Main/High, or SVC. Extreme fractional MVs at frame edges beyond the padding safety margin may differ by edge pixels.
 - **`h264enc`**: I/P frames only; no B frames, High profile, or SVC. `CABAC` is the optional Main profile path.
 - **`hevc` encoder**: intra-only IDR with no inter prediction; known upstream limitations for high-bit-depth/chroma combinations are documented in `h265/doc.go`.
-- **`rkmpp`**: Linux ARM64 RK3576 + MPP 1.3.9 whitelist and 1080p HEVC→H.264 fixed-QP transcode only; no 4K, 10-bit, 4:2:2/4:4:4, or dynamic resolution. The system must provide `librockchip_mpp.so.1` and `/dev/mpp_service` (not bundled). Native library crashes or hangs are outside in-process recovery guarantees.
+- **`rkmpp`** hardware testing covers Linux ARM64, RK3576, MPP 1.3.9, 1080p30, 8-bit 4:2:0 and fixed QP. The host must supply the MPP shared library (such as `librockchip_mpp.so.1`) and access to device nodes including `/dev/mpp_service`. Other RK models, 4K, 10-bit, 4:2:2/4:4:4 and dynamic resolution are outside the supported scope. Native crashes or permanent hangs cannot trigger an in-process fallback.
 - **Pure-Go performance**: throughput depends on the target CPU and `Options`; benchmark on the target device and tune `CABAC`, `SliceCount`, `EncodeSpeed`, and `AsyncEncode` for real-time 1080p workloads.
 
 ## Dependencies and acknowledgements
