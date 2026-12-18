@@ -217,6 +217,33 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P) erro
 
 	// Every block reads the copy and writes only its own samples, so the
 	// blocks spread over the workers once the copy is in place.
+	// tbIndex 在滤波坐标下等价于 (y*sh>>minTbLog2)*minTbWidth + x*sw>>minTbLog2：
+	// sw、sh 恒为 1 或 2（单色/4:4:4 为 1，4:2:0 为 2/2，4:2:2 为 2/1），此时
+	// 乘除都化为移位，消除 next 边界计算里的整除指令；任一方向不能化简时走通用路径。
+	tbDiv := func(stride int) int {
+		// 返回把样本坐标换算为最小块坐标所需的移位数，无法化简时返回 -1。
+		switch stride {
+		case 1:
+			return int(d.minTbLog2)
+		case 2:
+			if d.minTbLog2 >= 1 {
+				return int(d.minTbLog2) - 1
+			}
+		}
+
+		return -1
+	}
+
+	tbShift, tbYShift := tbDiv(sw), tbDiv(sh)
+
+	// tbStep 是下一个变换块边界的步长，tbMask 用于把坐标归到当前块起点；
+	// 仅在两个方向都能化为移位时计算，负移位数会触发运行时 panic。
+	var tbStep, tbMask int
+
+	if tbShift >= 0 {
+		tbStep, tbMask = 1<<tbShift, 1<<tbShift-1
+	}
+
 	return d.overRows(len(d.sao), func(c0, c1 int) {
 		for ctb := c0; ctb < c1; ctb++ {
 			if !d.saoEnabled(ctb, cIdx) {
@@ -267,23 +294,8 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P) erro
 					saoSample(d, plane, src, stride, x, y, w, h, sw, sh, p, a, b, shift, maxV)
 				}
 
-				// The next sample whose transform block may differ.
-				next := func(x int) int {
-					return min((x*sw>>d.minTbLog2+1)<<d.minTbLog2/sw, ihi)
-				}
-
-				for x := ilo; x < ihi; {
-					if d.noFilter[d.tbIndex(x*sw, y*sh)] {
-						x = next(x)
-
-						continue
-					}
-
-					run := x
-					for run < ihi && !d.noFilter[d.tbIndex(run*sw, y*sh)] {
-						run = next(run)
-					}
-
+				// Apply the offset of 8.7.3 to one unfiltered run.
+				apply := func(x, run int) {
 					o := &p.offset
 
 					if band {
@@ -295,8 +307,53 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P) erro
 							src[base+a[1]*stride+a[0]:], src[base+b[1]*stride+b[0]:],
 							run-x, o, maxV)
 					}
+				}
 
-					x = run
+				if tbShift >= 0 && tbYShift >= 0 {
+					// The next sample whose transform block may differ, with the
+					// boundary derivation reduced to shifts: the run ends where the
+					// transform block column ends, at most at ihi.
+					nf, tbRow := d.noFilter, (y>>tbYShift)*d.minTbWidth
+
+					for x := ilo; x < ihi; {
+						if nf[tbRow+x>>tbShift] {
+							x = min(x&^tbMask+tbStep, ihi)
+
+							continue
+						}
+
+						run := min(x&^tbMask+tbStep, ihi)
+						for run < ihi && !nf[tbRow+run>>tbShift] {
+							run = min(run&^tbMask+tbStep, ihi)
+						}
+
+						apply(x, run)
+
+						x = run
+					}
+				} else {
+					// Fallback for coordinates the shift reduction cannot express
+					// (sw=2 with minTbLog2=0); unreachable for spec streams.
+					next := func(x int) int {
+						return min((x*sw>>d.minTbLog2+1)<<d.minTbLog2/sw, ihi)
+					}
+
+					for x := ilo; x < ihi; {
+						if d.noFilter[d.tbIndex(x*sw, y*sh)] {
+							x = next(x)
+
+							continue
+						}
+
+						run := x
+						for run < ihi && !d.noFilter[d.tbIndex(run*sw, y*sh)] {
+							run = next(run)
+						}
+
+						apply(x, run)
+
+						x = run
+					}
 				}
 			}
 		}
