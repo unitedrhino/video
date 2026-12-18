@@ -215,10 +215,38 @@ func TransformResidual4x4(pSrc []int16) {
 	a1, b1, c1, d1 := rowPass(int(pSrc[1]), int(pSrc[5]), int(pSrc[9]), int(pSrc[13]))
 	a2, b2, c2, d2 := rowPass(int(pSrc[2]), int(pSrc[6]), int(pSrc[10]), int(pSrc[14]))
 	a3, b3, c3, d3 := rowPass(int(pSrc[3]), int(pSrc[7]), int(pSrc[11]), int(pSrc[15]))
-	colOut(pSrc, 0, a0, a1, a2, a3)
-	colOut(pSrc, 1, b0, b1, b2, b3)
-	colOut(pSrc, 2, c0, c1, c2, c3)
-	colOut(pSrc, 3, d0, d1, d2, d3)
+	g0_0 := a0 + a2
+	g1_0 := a0 - a2
+	g2_0 := (a1 >> 1) - a3
+	g3_0 := a1 + (a3 >> 1)
+	pSrc[0] = int16((g0_0 + g3_0 + 32) >> 6)
+	pSrc[4] = int16((g1_0 + g2_0 + 32) >> 6)
+	pSrc[8] = int16((g1_0 - g2_0 + 32) >> 6)
+	pSrc[12] = int16((g0_0 - g3_0 + 32) >> 6)
+	g0_1 := b0 + b2
+	g1_1 := b0 - b2
+	g2_1 := (b1 >> 1) - b3
+	g3_1 := b1 + (b3 >> 1)
+	pSrc[1] = int16((g0_1 + g3_1 + 32) >> 6)
+	pSrc[5] = int16((g1_1 + g2_1 + 32) >> 6)
+	pSrc[9] = int16((g1_1 - g2_1 + 32) >> 6)
+	pSrc[13] = int16((g0_1 - g3_1 + 32) >> 6)
+	g0_2 := c0 + c2
+	g1_2 := c0 - c2
+	g2_2 := (c1 >> 1) - c3
+	g3_2 := c1 + (c3 >> 1)
+	pSrc[2] = int16((g0_2 + g3_2 + 32) >> 6)
+	pSrc[6] = int16((g1_2 + g2_2 + 32) >> 6)
+	pSrc[10] = int16((g1_2 - g2_2 + 32) >> 6)
+	pSrc[14] = int16((g0_2 - g3_2 + 32) >> 6)
+	g0_3 := d0 + d2
+	g1_3 := d0 - d2
+	g2_3 := (d1 >> 1) - d3
+	g3_3 := d1 + (d3 >> 1)
+	pSrc[3] = int16((g0_3 + g3_3 + 32) >> 6)
+	pSrc[7] = int16((g1_3 + g2_3 + 32) >> 6)
+	pSrc[11] = int16((g1_3 - g2_3 + 32) >> 6)
+	pSrc[15] = int16((g0_3 - g3_3 + 32) >> 6)
 }
 
 // rowPass 一维整数变换蝶形（原行变换体）：输入 4 个系数，返回 4 个中间量。
@@ -229,19 +257,6 @@ func rowPass(d0, d1, d2, d3 int) (int, int, int, int) {
 	e2 := (d1 >> 1) - d3
 	e3 := d1 + (d3 >> 1)
 	return int(int16(e0 + e3)), int(int16(e1 + e2)), int(int16(e1 - e2)), int(int16(e0 - e3))
-}
-
-// colOut 第二遍蝶形加 (x+32)>>6 归一化：f 为各行第 i 个中间量，写回
-// pSrc[i]、pSrc[i+4]、pSrc[i+8]、pSrc[i+12]（与原列循环完全同位）。
-func colOut(pSrc []int16, i int, f0, f1, f2, f3 int) {
-	g0 := f0 + f2
-	g1 := f0 - f2
-	g2 := (f1 >> 1) - f3
-	g3 := f1 + (f3 >> 1)
-	pSrc[i+0] = int16((g0 + g3 + 32) >> 6)
-	pSrc[i+4] = int16((g1 + g2 + 32) >> 6)
-	pSrc[i+8] = int16((g1 - g2 + 32) >> 6)
-	pSrc[i+12] = int16((g0 - g3 + 32) >> 6)
 }
 
 // isZeroScalar 判断 dat[i0:16] 是否全部落在零系数判定的死区内(对应 C is_zero,行 7036-7047)。
