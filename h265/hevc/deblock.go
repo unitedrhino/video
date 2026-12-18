@@ -256,11 +256,13 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 	}
 
 	deep := d.pic.deep()
-	luma8, stride := d.pic.plane8(0)
-	luma16, stride16 := d.pic.plane16(0)
-
+	var luma8 []uint8
+	var luma16 []uint16
+	var stride int
 	if deep {
-		stride = stride16
+		luma16, stride = d.pic.plane16(0)
+	} else {
+		luma8, stride = d.pic.plane8(0)
 	}
 
 	step, line := 1, stride
@@ -269,6 +271,10 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 	}
 
 	base := y*stride + x
+	picW, picH := int(d.s.picWidthInLumaSamples), int(d.s.picHeightInLumaSamples)
+	bitDepth := d.pic.BitDepth
+	chromaOn := d.s.chromaArrayType() != 0
+	chromaMaskX, chromaMaskY := 8*d.s.subWidthC-1, 8*d.s.subHeightC-1
 
 	var (
 		plan     [2]lumaPlan
@@ -276,6 +282,7 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 		onC      [2]bool
 		qpC      [2]int32
 	)
+	lumaAny, chromaAny := false, false
 
 	for k := 0; k < 8; k += 4 {
 		var px, py, qx, qy int
@@ -288,7 +295,7 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 			qx, qy = x+k, y
 		}
 
-		if qy >= int(d.s.picHeightInLumaSamples) || qx >= int(d.s.picWidthInLumaSamples) {
+		if qy >= picH || qx >= picW {
 			continue
 		}
 
@@ -309,7 +316,8 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 		// transform, or is pulse code modulated with filtering turned off.
 		noP[k>>2], noQ[k>>2] = d.noFilter[pt], d.noFilter[qt]
 
-		if beta, tc := betaTc(qp, bs, sl, d.pic.BitDepth); beta != 0 && tc != 0 {
+		if beta, tc := betaTc(qp, bs, sl, bitDepth); beta != 0 && tc != 0 {
+			lumaAny = true
 			if deep {
 				plan[k>>2] = deblockLumaPlan(luma16, base+k*line, line, step, beta, tc)
 			} else {
@@ -317,23 +325,34 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 			}
 		}
 
-		if bs != 2 || d.s.chromaArrayType() == 0 {
+		if bs != 2 || !chromaOn {
 			continue
 		}
 
-		if (vertical && x%(8*d.s.subWidthC) != 0) || (!vertical && y%(8*d.s.subHeightC) != 0) {
+		// 8*subWidthC/subHeightC 为 8 或 16，模运算等价于按位与。
+		if vertical {
+			if x&chromaMaskX != 0 {
+				continue
+			}
+		} else if y&chromaMaskY != 0 {
 			continue
 		}
 
 		onC[k>>2], qpC[k>>2] = true, qp
+		chromaAny = true
 	}
 
-	d.deblockChromaEdge(x, y, vertical, sl, &onC, &qpC, &noP, &noQ)
+	if chromaAny {
+		d.deblockChromaEdge(x, y, vertical, sl, &onC, &qpC, &noP, &noQ)
+	}
+	if !lumaAny {
+		return
+	}
 
 	if deep {
-		deblockLumaEdge(luma16, base, line, step, plan, d.pic.BitDepth, noP, noQ, scratch)
+		deblockLumaEdge(luma16, base, line, step, plan, bitDepth, noP, noQ, scratch)
 	} else {
-		deblockLumaEdge(luma8, base, line, step, plan, d.pic.BitDepth, noP, noQ, scratch)
+		deblockLumaEdge(luma8, base, line, step, plan, bitDepth, noP, noQ, scratch)
 	}
 }
 
