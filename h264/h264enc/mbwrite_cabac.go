@@ -643,10 +643,10 @@ func cabacWriteLevels(cb *cabacEncoder, coeffs []int16, levelBase int) {
 	for i := len(coeffs) - 1; i >= 0; i-- {
 		coeff := int(coeffs[i])
 		value := absInt(coeff)
-		ctx := levelBase + absLevel1Tab[node]
 		if value > 1 {
-			cb.Decision(ctx, true)
-			ctx = levelBase + absLevelGT1Tab[node]
+			p := levelPack[node]
+			cb.Decision(levelBase+int(p>>8&0xff), true)
+			ctx := levelBase + int(p>>16&0xff)
 			for j := min(value, 15) - 2; j > 0; j-- {
 				cb.Decision(ctx, true)
 			}
@@ -655,12 +655,29 @@ func cabacWriteLevels(cb *cabacEncoder, coeffs []int16, levelBase int) {
 			} else {
 				cb.UEBypass(0, value-15)
 			}
-			node = transitionGT1Tab[node]
+			node = int(p >> 24)
 		} else {
-			cb.Decision(ctx, false)
-			node = transitionOneTab[node]
+			p := levelPack[node]
+			cb.Decision(levelBase+int(p>>8&0xff), false)
+			node = int(p & 0xff)
 		}
 		cb.Bypass(coeff < 0)
+	}
+}
+
+// levelPack 打包 level 上下文表:bit24..31 为 value>1 的 node 转移
+// (transitionGT1Tab),bit16..23 为 value>1 的上下文增量(absLevelGT1Tab),
+// bit8..15 为 value==1 的上下文增量(absLevel1Tab),bit0..7 为 value==1
+// 的 node 转移(transitionOneTab)。一次读取即可完成上下文选择与状态转移,
+// 与原四张 [8]int 表逐项一致,由 init 派生并由差分测试守护。
+var levelPack [8]uint32
+
+func init() {
+	for node := 0; node < 8; node++ {
+		levelPack[node] = uint32(transitionGT1Tab[node])<<24 |
+			uint32(absLevelGT1Tab[node])<<16 |
+			uint32(absLevel1Tab[node])<<8 |
+			uint32(transitionOneTab[node])
 	}
 }
 
@@ -677,10 +694,10 @@ var transitionOneTab = [8]int{1, 2, 3, 3, 4, 5, 6, 7}
 var transitionGT1Tab = [8]int{4, 4, 4, 4, 5, 6, 7, 7}
 
 // cabacScanLuma16 是 16 系数块的 CABAC 扫描序到 minih264 转置量化布局的映射。
-var cabacScanLuma16 = [16]int{0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15}
+var cabacScanLuma16 = [16]uint8{0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15}
 
 // cabacScanLuma15 是 15 系数 AC 块(排除直流)的扫描映射。
-var cabacScanLuma15 = [15]int{4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15}
+var cabacScanLuma15 = [15]uint8{4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15}
 
 // absInt 返回整数绝对值。
 func absInt(v int) int {
@@ -692,6 +709,14 @@ func absInt(v int) int {
 
 // boolInt 将布尔值转换为 0 或 1。
 func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+// bool16 将布尔值转换为 0 或 1 的 uint16,供位计数函数免分支使用。
+func bool16(v bool) uint16 {
 	if v {
 		return 1
 	}
