@@ -2,9 +2,26 @@
 
 [中文首页](README.md) · [English overview](README_en.md) · [Go 示例](examples/transcode/main.go) · [RK3576 自动选择](README.md#rk3576-自动硬件加速)
 
-**本次独立库复测**使用仓库附带的 720p 短片。在输出大小相差 0.86% 时，FFmpeg/libx264 用时更短，纯 Go 的进程峰值内存更低。下文还列出迁出前联犀 `avsvr` 的 1080p30 长文件、RTSP 和 RK3576 实机记录。各组的素材、编码参数和构建选项不同，请在同一组内比较。
+独立库有两组可复测的文件实验。四路 1080p 使用直接调库和逐路命令行作对照，单路 720p 使用仓库附带的短片。后文单列迁出前联犀 `avsvr` 的长文件、RTSP 和 RK3576 实机记录。各组的素材、编码参数、内存口径和构建选项不同，请在同一组内比较。
 
-**Reading the tables**. The 720p test uses the bundled clip and the standalone Go example. The 1080p results come from earlier UnitedRhino tests. CPU is total user plus system time across threads. Wall is elapsed time. Peak RSS measures process memory and excludes device memory. Y-PSNR compares the decoded output against the decoded HEVC input, one frame at a time. A dash indicates an unavailable or unreliable measurement.
+**Reading the tables**. The four-stream 1080p and single-stream 720p tests use the standalone library. The long-file, RTSP and RK3576 measurements predate extraction. CPU is total user plus system time across threads. Wall is elapsed time. PSS apportions shared pages across processes. RSS includes shared pages in each process. Y-PSNR compares the decoded output against the decoded HEVC input, one frame at a time. A dash indicates an unavailable or unreliable measurement.
+
+## 四路 1080p30 · FFmpeg CLI vs in-process libraries
+
+[复测程序与步骤](benchmarks/1080p/) · [四轮原始记录](benchmarks/1080p/measured/results.csv) · [码流核对和波动范围](benchmarks/1080p/measured/summary.md)
+
+每路独立转同一段 10 秒的 `testsrc2` 动态图案，300 帧 H.265 输入，300 帧 H.264 Main 输出。四路合计 1,200 帧，共用 4 个逻辑 CPU。每组跑 4 轮，取各指标中位数。每隔约 50 ms 对任务组内的进程合计一次 PSS，取每轮采样峰值。时间包括启动与文件读写。
+
+| 四路并发 | 进程数 | CPU (s) | Wall (s) | Peak PSS (MiB) | Bytes/stream | Y-PSNR (dB) |
+|---|---:|---:|---:|---:|---:|---:|
+| FFmpeg CLI | 4 | 46.58 | 12.15 | 566.1 | 9,939,679 | 47.520 |
+| libavformat + libavcodec | 4 | 45.50 | 13.44 | 344.0 | 9,939,679 | 47.520 |
+| libavformat + libavcodec | 1 | 44.65 | 13.36 | 320.6 | 9,939,679 | 47.520 |
+| Go `transcode` v0.2.0 | 1 | 70.55 | 23.10 | 212.4 | 10,014,925 | 46.757 |
+
+前三组都用 FFmpeg 7.1.6 和 libx264，输出逐字节相同。比较进程数请看中间两行，同一份程序从四进程改为单进程四线程，峰值 PSS 低约 6.8%，耗时差小于轮间波动。最后两行比较两套单进程实现，Go 的峰值 PSS 低约 33.7%，耗时多约 72.9%，输出大约 0.76%，亮度 PSNR 低约 0.76 dB。实际差异也受编码参数、缓冲管理和文件读写方式影响。
+
+All four configurations exceeded the ten-second input duration. These short synthetic file tests include startup and I/O. Measure sustained throughput and latency separately on the target camera streams. The two middle rows use the same C program. The last two rows compare single-process implementations with different rate control at similar output sizes.
 
 ## 1. 独立库复测 · 720p, 300 frames
 

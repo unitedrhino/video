@@ -1,0 +1,6 @@
+# 复测在本目录生成的程序、输入和逐轮输出。
+/avbench
+/gobench
+/input.h265
+/trial/
+/__pycache__/

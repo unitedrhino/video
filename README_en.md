@@ -38,6 +38,8 @@ If a camera sends H.265 and the player only accepts H.264, use `transcode.New` f
 
 **Standalone test** with the bundled 720p clip on four logical CPUs, four runs per encoder. The outputs differed in size by 0.86%. Median wall time was 3.856 s for Go and 2.654 s for FFmpeg/libx264. Median peak RSS was 38.5 MiB and 136.2 MiB, respectively. Both outputs decoded to all 300 frames.
 
+The **[four-stream 1080p30 benchmark](benchmarks/1080p/)** includes direct calls to FFmpeg libraries. Four independent pipelines processed the same ten-second synthetic clip on four logical CPUs. In the two single-process runs, Go and FFmpeg/libx264 took a median 23.10 s and 13.36 s respectively. Median sampled peak PSS was 212.4 MiB for Go and 320.6 MiB for FFmpeg. Go output was 0.76% larger with 0.76 dB lower luma PSNR. All four configurations took longer than ten seconds. PSS apportions shared pages, so keep these results separate from the single-stream 720p peak RSS figures.
+
 The table also includes 1080p30 file tests from before the library was extracted. Each row compares the same input on the same platform. CPU time sums work across threads. Size and luma PSNR deltas use FFmpeg as the reference.
 
 | Platform and frames | Video path | Library CPU time | FFmpeg CPU time | Output size Δ | Y-PSNR Δ |
