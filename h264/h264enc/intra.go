@@ -1,5 +1,7 @@
 package h264enc
 
+import "unsafe"
+
 // intra.go 帧内预测与帧内模式决策,对应 minih264e.h PLAIN_C 段 6162-6507 与 9514-9693。
 //
 // 主要模块划分:
@@ -21,16 +23,15 @@ package h264enc
 // intraLd32 从 b 的 off 处按小端读取 4 字节打包为 uint32,
 // 等价 C 的 *(const uint32_t*)&b[off](x86/ARM 小端布局)。
 func intraLd32(b []uint8, off int) uint32 {
-	return uint32(b[off]) | uint32(b[off+1])<<8 | uint32(b[off+2])<<16 | uint32(b[off+3])<<24
+	// 小端平台一次 32 位加载；调用方保证 off..off+3 位于块/边界缓冲内。
+	return *(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(b)), off))
 }
 
 // intraSt32 将 v 按小端写入 b 的 off 处 4 字节,
 // 等价 C 的 *(uint32_t*)&b[off] = v。
 func intraSt32(b []uint8, off int, v uint32) {
-	b[off] = uint8(v)
-	b[off+1] = uint8(v >> 8)
-	b[off+2] = uint8(v >> 16)
-	b[off+3] = uint8(v >> 24)
+	// 小端平台一次 32 位写，避免四次字节拆写与重复边界检查。
+	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(b)), off)) = v
 }
 
 // intraPredictDc 计算 DC 预测值并按字节复制成 uint32(对应 C intra_predict_dc,行 6162-6188)。
