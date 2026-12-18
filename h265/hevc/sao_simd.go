@@ -180,6 +180,37 @@ func saoBandRowSIMD8Plan(dst, src []uint8, n int, plan *saoBandPlan, maxV int32)
 			out.SaturateToUint8().Store(dst[x : x+16])
 		}
 	}
+	if x < m && m-x >= 8 {
+		// 8..15 样本尾段:一次 16 通道掩码加载/写回,避免逐像素标量分类。
+		mv := archsimd.BroadcastUint16x16(plan.mul)
+		bv := archsimd.BroadcastUint16x16(uint16(plan.band))
+		b31 := archsimd.BroadcastUint16x16(31)
+		c255 := archsimd.BroadcastUint16x16(255)
+		ks := [4]archsimd.Uint16x16{
+			archsimd.BroadcastUint16x16(0), archsimd.BroadcastUint16x16(1),
+			archsimd.BroadcastUint16x16(2), archsimd.BroadcastUint16x16(3),
+		}
+		offs := [4]archsimd.Uint16x16{
+			archsimd.BroadcastUint16x16(plan.mag[0]), archsimd.BroadcastUint16x16(plan.mag[1]),
+			archsimd.BroadcastUint16x16(plan.mag[2]), archsimd.BroadcastUint16x16(plan.mag[3]),
+		}
+		v8, _ := archsimd.LoadUint8x16Part(src[x:m])
+		v := v8.ExtendToUint16()
+		k := v.MulHigh(mv).Sub(bv).And(b31)
+		out := v
+		for j := range 4 {
+			var sel archsimd.Uint16x16
+			if plan.neg[j] {
+				sel = v.SubSaturated(offs[j])
+			} else {
+				sel = v.AddSaturated(offs[j])
+			}
+			out = sel.Merge(out, k.Equal(ks[j]))
+		}
+		out = v.Merge(out, k.Greater(ks[3])).Min(c255)
+		out.SaturateToUint8().StorePart(dst[x:m])
+		x = m
+	}
 	if x < n {
 		end := min(n, len(dst), len(src))
 		if x < end {
@@ -250,6 +281,29 @@ func saoEdgeRowSIMD8(dst, src, na, nb []uint8, n int, offset *[4]int32, maxV int
 			out = out.Min(c255)
 			out.SaturateToUint8().Store(dst[x : x+16])
 		}
+	}
+	if x < m && m-x >= 8 {
+		c255 := archsimd.BroadcastUint16x16(255)
+		offs := [4]archsimd.Uint16x16{
+			archsimd.BroadcastUint16x16(mag[0]), archsimd.BroadcastUint16x16(mag[1]),
+			archsimd.BroadcastUint16x16(mag[2]), archsimd.BroadcastUint16x16(mag[3]),
+		}
+		v8, _ := archsimd.LoadUint8x16Part(src[x:m])
+		v := v8.ExtendToUint16()
+		va8, _ := archsimd.LoadUint8x16Part(na[x:m])
+		va := va8.ExtendToUint16()
+		vb8, _ := archsimd.LoadUint8x16Part(nb[x:m])
+		vb := vb8.ExtendToUint16()
+		ltA, gtA, eqA := v.Less(va), v.Greater(va), v.Equal(va)
+		ltB, gtB, eqB := v.Less(vb), v.Greater(vb), v.Equal(vb)
+		out := v
+		out = v.AddSaturated(offs[0]).Merge(out, ltA.And(ltB))
+		out = v.AddSaturated(offs[1]).Merge(out, ltA.And(eqB).Or(eqA.And(ltB)))
+		out = v.SubSaturated(offs[2]).Merge(out, gtA.And(eqB).Or(eqA.And(gtB)))
+		out = v.SubSaturated(offs[3]).Merge(out, gtA.And(gtB))
+		out = out.Min(c255)
+		out.SaturateToUint8().StorePart(dst[x:m])
+		x = m
 	}
 	if x < n {
 		end := min(n, len(dst), len(src), len(na), len(nb))
