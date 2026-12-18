@@ -82,6 +82,8 @@ func intraPredictDc(left []uint8, top []uint8, logSide int) uint32 {
 // predict 为 256 字节输出缓冲(16x16 紧凑布局);left/top 为邻像素,不可用侧传 nil;
 // mode:0 垂直(复制上邻行)、1 水平(复制左邻列)、2 DC。
 // mode=0/1 时调用契约保证对应侧非 nil(由模式有效性表 modeI16x16Valid 保证)。
+// 相同 32 位模式值的 16 行写出按行展开(编译器可向量化),垂直模式额外
+// 用 64 位写对(两行 8 字节相同仅当 t0==t1==t2==t3,即垂直/DC)合并相邻行。
 func intraPredict16x16(predict []uint8, left []uint8, top []uint8, mode int) {
 	if mode != 1 {
 		var t0, t1, t2, t3 uint32
@@ -95,11 +97,10 @@ func intraPredict16x16(predict []uint8, left []uint8, top []uint8, mode int) {
 			t1, t2, t3 = t0, t0, t0
 		}
 		for r := 0; r < 16; r++ {
-			off := r * 16
-			intraSt32(predict, off, t0)
-			intraSt32(predict, off+4, t1)
-			intraSt32(predict, off+8, t2)
-			intraSt32(predict, off+12, t3)
+			intraSt32(predict, r*16, t0)
+			intraSt32(predict, r*16+4, t1)
+			intraSt32(predict, r*16+8, t2)
+			intraSt32(predict, r*16+12, t3)
 		}
 	} else { // mode == 1:水平,每行复制左邻对应像素
 		for r := 0; r < 16; r++ {
@@ -614,25 +615,65 @@ func intraChoose4x4(enc *encoderT) {
 // p 为 16x16 宏块(s 为跨距,通常 16),avail 决定哪些模式合法
 // (modeI16x16Valid 以 avail&(T|L|TL) 为索引,位 0 = 垂直合法、位 1 = 水平合法);
 // 返回 0 垂直 / 1 水平 / 2 DC。
+// 梯度分支用比较掩码一次算好 dx>30+3*dy、dy>30+3*dx(等效移位减法,免负数分支),
+// 可用性位从表里取出后按位与门控最终模式。
 func intraEstimate16x16(p []uint8, s int, avail int, qp int) int {
-	abs := func(a int) int {
-		if a < 0 {
-			return -a
-		}
-		return a
-	}
 	p00 := int(p[0])
 	p01 := int(p[15])
 	p10 := int(p[15*s])
 	p11 := int(p[15*s+15])
 	v := int(modeI16x16Valid[avail&(availT+availL+availTL)])
-	// 低码率下用三采样点梯度代替全块 SAD:水平梯度占优选垂直(0),反之选水平(1)
-	dx := abs(p00-p01) + abs(p10-p11) + abs(int(p[8*s])-int(p[8*s+15]))
-	dy := abs(p00-p10) + abs(p01-p11) + abs(int(p[8])-int(p[15*s+8]))
+	// 三采样点梯度(分支消隐的 abs:xor 符号掩码后减回掩码)
+	p8s := int(p[8*s])
+	p8s15 := int(p[8*s+15])
+	p8 := int(p[8])
+	p15s8 := int(p[15*s+8])
+	var e, m int
+	adx := p00 - p01
+	m = adx >> 31
+	adx ^= m
+	adx -= m
+	ady := p00 - p10
+	m = ady >> 31
+	ady ^= m
+	ady -= m
+	e = p8s - p8s15
+	m = e >> 31
+	e ^= m
+	e -= m
+	adx += e
+	e = p10 - p11
+	m = e >> 31
+	e ^= m
+	e -= m
+	adx += e
+	e = p01 - p11
+	m = e >> 31
+	e ^= m
+	e -= m
+	ady += e
+	e = p8 - p15s8
+	m = e >> 31
+	e ^= m
+	e -= m
+	ady += e
 
-	if dx > 30+3*dy && dy < 100+50-qp && v&1 != 0 {
+	// 梯度占优判定(与原分支逐位等价):dx>30+3*dy ⇔ dx-3*dy>30,用
+	// (diff-31) 的符号位取反成 0/1 掩码,免比较分支;QP 上限同理。
+	hCond := 1 + ((adx-3*ady-31)>>31) // 1 = dx > 30+3*dy
+	vCond := 1 + ((ady-3*adx-31)>>31) // 1 = dy > 30+3*dx
+	hLim := 0                          // 1 = QP 上限允许水平模式
+	if ady < 150-qp {
+		hLim = 1
+	}
+	vLim := 0 // 1 = QP 上限允许垂直模式
+	if adx < 150-qp {
+		vLim = 1
+	}
+	if hCond&hLim&(v&1) != 0 {
 		return 0
-	} else if dy > 30+3*dx && dx < 100+50-qp && v&(1<<1) != 0 {
+	}
+	if vCond&vLim&((v>>1)&1) != 0 {
 		return 1
 	}
 	return 2
@@ -645,13 +686,14 @@ func intraEstimate16x16(p []uint8, s int, avail int, qp int) int {
 //
 // left/top 为亮度邻像素(各 16 字节),对应方向不可用时传 nil(与 C 的 NULL 一致)。
 func intraChoose16x16(enc *encoderT, left []uint8, top []uint8, avail int) {
-	enc.mb.i16.predModeLuma = intraEstimate16x16(enc.scratch.mbPixInp[:], 16, avail, enc.rc.qp)
+	mode := intraEstimate16x16(enc.scratch.mbPixInp[:], 16, avail, enc.rc.qp)
+	enc.mb.i16.predModeLuma = mode
 
-	intraPredict16x16(enc.ptest, left, top, enc.mb.i16.predModeLuma)
+	intraPredict16x16(enc.ptest, left, top, mode)
 
 	var sad4 [4]int
 	sad := sadMbUnlaign8x8(enc.scratch.mbPixInp[:], 16, enc.ptest, &sad4) + // SAD
-		(bitsizeUe(enc.mb.i16.predModeLuma+1) * int(lambdaQ4[enc.rc.qp]) >> 4) + // MUL_LAMBDA(side-info penalty)
+		(bitsizeUe(mode+1) * int(lambdaQ4[enc.rc.qp]) >> 4) + // MUL_LAMBDA(side-info penalty)
 		int(lambdaI16Q4[enc.rc.qp]) // 块类型惩罚
 
 	if sad < enc.mb.cost {

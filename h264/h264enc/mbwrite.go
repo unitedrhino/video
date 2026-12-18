@@ -1,5 +1,7 @@
 package h264enc
 
+import "unsafe"
+
 // mbwrite.go CAVLC 熵编码模块:量化残差的 vlc_encode 与宏块语法元素组装 mb_write,
 // 对应 minih264e.h 行 7229-7554(vlc_encode,本文件复刻其中 7324-7553 的展开分支)与
 // 行 9175-9512(mb_write)。
@@ -619,23 +621,50 @@ func mbWrite(enc *encoderT, skipRefOff int, chromaRef [2]int) {
 		break
 	}
 
-	// 保存本宏块最右列/最下行到邻块缓存,供右侧与下方宏块使用
-	// (C 9490-9511;topLine 的 [32+uv] 存各平面右下角像素,[48+x*32] 起为顶行)
-	for uv := 0; uv < 3; uv++ {
-		n := 16
-		off := 0
-		if uv != 0 {
-			n = 8
-			off = 8 + uv*8 // 顶行缓存中 U/V 平面的段偏移
-		}
-		top := enc.topLine[48+enc.mb.x*32+off:]
-		left := enc.topLine[off:]
-		mb := decMb(enc, uv)
-
-		enc.topLine[32+uv] = top[n-1]
-		for i := 0; i < n; i++ {
-			left[i] = mb[n-1+i*enc.dec.Stride[uv]]
-			top[i] = mb[(n-1)*enc.dec.Stride[uv]+i]
-		}
+	x16 := uintptr(enc.mb.x) * 16
+	x8 := uintptr(enc.mb.x) * 8
+	stride0 := uintptr(enc.dec.Stride[0])
+	strideU := uintptr(enc.dec.Stride[1])
+	strideV := uintptr(enc.dec.Stride[2])
+	// 平面内偏移 = 行偏移 + 宏块列偏移(decBand 行号局部化)
+	offY := uintptr(enc.mb.y) * 16 * stride0 + x16
+	offU := uintptr(enc.mb.y) * 8 * strideU + x8
+	offV := uintptr(enc.mb.y) * 8 * strideV + x8
+	if enc.slice.decBand {
+		loc := uintptr(enc.slice.startRow)
+		offY -= loc * 16 * stride0
+		offU -= loc * 8 * strideU
+		offV -= loc * 8 * strideV
+	}
+	if !enc.slice.decBand && enc.param.ConstInputFlag != 0 {
+		offY += (stride0 + 1) * 16
+		offU += (strideU + 1) * 8
+		offV += (strideV + 1) * 8
+	}
+	// 最远访问点显式边界检查:短平面输入保持原逐字节读写的越界 panic 语义,
+	// 其后的行列拷贝经 SliceData 指针访问不再逐字节检查
+	_ = enc.dec.Yuv[0][offY+15*stride0+15]
+	_ = enc.dec.Yuv[1][offU+7*strideU+7]
+	_ = enc.dec.Yuv[2][offV+7*strideV+7]
+	srcY := unsafe.Pointer(unsafe.SliceData(enc.dec.Yuv[0]))
+	srcU := unsafe.Pointer(unsafe.SliceData(enc.dec.Yuv[1]))
+	srcV := unsafe.Pointer(unsafe.SliceData(enc.dec.Yuv[2]))
+	topCol := uintptr(enc.mb.x) * 32
+	dst := unsafe.Pointer(unsafe.SliceData(enc.topLine))
+	// 右下角缓存:与原实现一致,取"本列顶行缓存的行尾像素"(写顶行前的旧值,
+	// 即上一帧同一宏块列留下的像素),不是当前宏块底行行尾
+	*(*uint8)(unsafe.Add(dst, 32)) = *(*uint8)(unsafe.Add(dst, 48+topCol+15))
+	*(*uint8)(unsafe.Add(dst, 33)) = *(*uint8)(unsafe.Add(dst, 48+topCol+16+7))
+	*(*uint8)(unsafe.Add(dst, 34)) = *(*uint8)(unsafe.Add(dst, 48+topCol+24+7))
+	for i := uintptr(0); i < 16; i++ {
+		*(*uint8)(unsafe.Add(dst, i)) = *(*uint8)(unsafe.Add(srcY, offY+i*stride0+15))
+		*(*uint8)(unsafe.Add(dst, 48+topCol+i)) = *(*uint8)(unsafe.Add(srcY, offY+15*stride0+i))
+	}
+	// 色度 U/V:各 8 字节列/行;左邻段偏移 16(U)/24(V),顶行段偏移 64(U)/72(V)
+	for i := uintptr(0); i < 8; i++ {
+		*(*uint8)(unsafe.Add(dst, 16+i)) = *(*uint8)(unsafe.Add(srcU, offU+i*strideU+7))
+		*(*uint8)(unsafe.Add(dst, 48+topCol+16+i)) = *(*uint8)(unsafe.Add(srcU, offU+7*strideU+i))
+		*(*uint8)(unsafe.Add(dst, 24+i)) = *(*uint8)(unsafe.Add(srcV, offV+i*strideV+7))
+		*(*uint8)(unsafe.Add(dst, 48+topCol+24+i)) = *(*uint8)(unsafe.Add(srcV, offV+7*strideV+i))
 	}
 }
