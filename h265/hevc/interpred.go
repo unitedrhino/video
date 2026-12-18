@@ -363,7 +363,14 @@ func predUni[P pixel](dst []P, dstOff, dstStride int, src []int16, srcStride, w,
 
 	if k := predUniAsm; k != nil && bitDepth == 8 {
 		if p, ok := any(dst).([]uint8); ok {
-			if n := w &^ 7; n != 0 {
+			// 宽恰为 4 时宽 8 内核无能为力，走专用的每行 4 像素内核。
+			if w == 4 {
+				if predUni4Hook != nil {
+					predUni4Hook(p[dstOff:], dstStride, src, srcStride, h, shift)
+
+					return
+				}
+			} else if n := w &^ 7; n != 0 {
 				k(p[dstOff:], dstStride, src, srcStride, n, h, shift)
 
 				if n == w {
@@ -398,7 +405,14 @@ func predBi[P pixel](dst []P, dstOff, dstStride int, a, b []int16, srcStride, w,
 
 	if k := predBiAsm; k != nil && bitDepth == 8 {
 		if p, ok := any(dst).([]uint8); ok {
-			if n := w &^ 7; n != 0 {
+			// 宽恰为 4 时宽 8 内核无能为力，走专用的每行 4 像素内核。
+			if w == 4 {
+				if predBi4Hook != nil {
+					predBi4Hook(p[dstOff:], dstStride, a, b, srcStride, h, shift)
+
+					return
+				}
+			} else if n := w &^ 7; n != 0 {
 				k(p[dstOff:], dstStride, a, b, srcStride, n, h, shift)
 
 				if n == w {
