@@ -63,10 +63,33 @@ func interpolateChroma(enc *encoderT, mv Point) {
 			wh.Y = 4
 		}
 	}
-	// 子块网格计数:色度宏块为 8×8 像素,C 循环以 (x+wh.X)&7 回绕,
-	// 等价于每方向 8/wh.X 个子块(wh.X∈{4,8} 且整除 8)
-	nx := 8 / int(wh.X)
-	ny := 8 / int(wh.Y)
+	if wh.X == 8 && wh.Y == 8 {
+		// 绝大多数宏块为 16x16/skip:跳过两层网格循环与除法,每色度平面单点处理。
+		mva := mbAbsMv(enc, enc.mb.mv[0])
+		my, mx := int(mva.Y)>>3, int(mva.X)>>3
+		fx, fy := mva.X&7, mva.Y&7
+		for i := 1; i < 3; i++ {
+			refBase := enc.ref.Yuv[i]
+			stride := enc.ref.Stride[i]
+			ref := refBase[planeOrigin(&enc.ref, i)+my*stride+mx:]
+			dstBase := enc.ptest[(i-1)*8:]
+			if fx|fy == 0 {
+				copyWh(ref, stride, dstBase, 8, 8)
+			} else {
+				qpelInterpolateChroma(ref, stride, dstBase, wh, Point{X: fx, Y: fy})
+			}
+		}
+		return
+	}
+	// 4 像素子块:色度宏块为 8×8,C 循环以 (x+wh.X)&7 回绕等价于每方向
+	// 2 个子块;避免运行时整数除法。
+	nx, ny := 1, 1
+	if wh.X == 4 {
+		nx = 2
+	}
+	if wh.Y == 4 {
+		ny = 2
+	}
 	for i := 1; i < 3; i++ {
 		refBase := enc.ref.Yuv[i]
 		stride := enc.ref.Stride[i]
