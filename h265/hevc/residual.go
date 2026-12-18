@@ -442,34 +442,35 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 	numGreater1 := 0
 	greater1Ctx := 1
+	ctxBase := ctxSet * 4
+	if b.cIdx > 0 {
+		ctxBase += 16
+	}
 
 	for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
+		if numGreater1 >= 8 {
+			break
+		}
 		k := 15 - bits.TrailingZeros16(r)
 
-		if numGreater1 < 8 {
-			ctx := ctxSet*4 + min(3, greater1Ctx)
-			if b.cIdx > 0 {
-				ctx += 16
+		ctx := ctxBase + min(3, greater1Ctx)
+		g1 := c.decodeBin(ctxCoeffAbsLevelGreater1Flag+ctx) != 0
+		if g1 {
+			g1Bits |= uint16(1) << uint(numGreater1)
+		}
+		numGreater1++
+
+		st.greater1Ctx = greater1Ctx
+		st.lastGreater1 = g1
+
+		if g1 {
+			greater1Ctx = 0
+
+			if lastGreater1 < 0 {
+				lastGreater1 = k
 			}
-
-			g1 := c.decodeBin(ctxCoeffAbsLevelGreater1Flag+ctx) != 0
-			if g1 {
-				g1Bits |= uint16(1) << uint(numGreater1)
-			}
-			numGreater1++
-
-			st.greater1Ctx = greater1Ctx
-			st.lastGreater1 = g1
-
-			if g1 {
-				greater1Ctx = 0
-
-				if lastGreater1 < 0 {
-					lastGreater1 = k
-				}
-			} else if greater1Ctx > 0 {
-				greater1Ctx++
-			}
+		} else if greater1Ctx > 0 {
+			greater1Ctx++
 		}
 	}
 
@@ -515,13 +516,18 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 	var sumAbs int32
 
 	firstRemaining := true
+	g1Remain := g1Bits
+	signShift := signBits << uint(16-npos)
 
 	for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
 		k := 15 - bits.TrailingZeros16(r)
 
+		g1b := g1Remain & 1
+		g1Remain >>= 1
+
 		base := int32(1)
 		if numSig < 8 {
-			base += int32(g1Bits >> uint(numSig) & 1)
+			base += int32(g1b)
 		}
 
 		if k == lastGreater1 && greater2 {
@@ -555,7 +561,8 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 		sumAbs += level
 
-		sign := signBits>>(uint(npos)-1-uint(numSig))&1 != 0
+		sign := signShift&0x8000 != 0
+		signShift <<= 1
 
 		if sign {
 			level = -level
