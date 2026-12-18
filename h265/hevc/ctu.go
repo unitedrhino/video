@@ -79,6 +79,8 @@ type ctuDecoder struct {
 	mvWidth   int
 	curX      int
 	curY      int
+	curTbAddr int32
+	curRs     int
 	cuX       int
 	cuY       int
 	cuSize    int

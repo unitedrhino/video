@@ -16,11 +16,32 @@ func (d *ctuDecoder) availablePB(xN, yN int) bool {
 	sameCb := xN >= d.cuX && xN < d.cuX+d.cuSize && yN >= d.cuY && yN < d.cuY+d.cuSize
 
 	if !sameCb {
-		return d.available(d.curX, d.curY, xN, yN)
+		if d.minTbAddr[d.tbIndex(xN, yN)] >= d.curTbAddr {
+			return false
+		}
+		if d.simpleAvail {
+			return true
+		}
+		nbRs := (yN>>d.s.ctbLog2SizeY)*int(d.s.picWidthInCtbs) + xN>>d.s.ctbLog2SizeY
+		if d.tileID[d.rsToTs[d.curRs]] != d.tileID[d.rsToTs[nbRs]] {
+			return false
+		}
+		return d.ctbSliceAddr[nbRs] == int32(d.sliceAddrRs)
 	}
 
 	return !(d.puW<<1 == d.cuSize && d.puH<<1 == d.cuSize && d.partIdx == 1 &&
 		d.cuY+d.puH <= yN && d.cuX+d.puW > xN)
+}
+
+// setCur 同步当前预测块的坐标并缓存其最小块地址与 CTB 光栅号，热路径
+// 判断邻块可用性时无需重复计算当前块下标。
+func (d *ctuDecoder) setCur(x, y int) {
+	d.curX, d.curY = x, y
+	d.curTbAddr = d.minTbAddr[d.tbIndex(x, y)]
+	if d.simpleAvail {
+		return
+	}
+	d.curRs = (y>>d.s.ctbLog2SizeY)*int(d.s.picWidthInCtbs) + x>>d.s.ctbLog2SizeY
 }
 
 func (d *ctuDecoder) neighbourMV() neighbour {
@@ -174,7 +195,7 @@ func (d *ctuDecoder) interPredIdc(nPbW, nPbH, depth int) int {
 func (d *ctuDecoder) predictionUnit(x, y, w, h, partIdx, partMode, depth, nCbS, xCb, yCb int,
 	skip bool,
 ) error {
-	d.curX, d.curY = x, y
+	d.setCur(x, y)
 	d.cuX, d.cuY, d.cuSize = xCb, yCb, nCbS
 	d.puW, d.puH, d.partIdx = w, h, partIdx
 
@@ -222,13 +243,13 @@ func (d *ctuDecoder) predictionUnit(x, y, w, h, partIdx, partMode, depth, nCbS, 
 			}
 		}
 
-		d.curX, d.curY = mx, my
+		d.setCur(mx, my)
 		d.puW, d.puH, d.partIdx = mw, mh, mIdx
 
 		cand := mergeCandidates(d.mergeCd[:], nb, mx, my, mw, mh, mIdx, partMode,
 			int(d.sh.maxNumMergeCand), int(d.p.log2ParallelMergeLevel))
 
-		d.curX, d.curY = x, y
+		d.setCur(x, y)
 		d.puW, d.puH, d.partIdx = w, h, partIdx
 
 		if len(cand) < int(d.sh.maxNumMergeCand) {
