@@ -197,6 +197,7 @@ func (d *ctuDecoder) deblock() error {
 			if vertical && deblockStrongAsm != nil && deblockNormalAsm != nil && deblockTurnIn != nil {
 				scratch = new([64]uint8)
 			}
+			hPic := int(d.s.picHeightInLumaSamples)
 			for r := r0; r < r1; r++ {
 				y := r * 8
 
@@ -207,6 +208,21 @@ func (d *ctuDecoder) deblock() error {
 				for x := 0; x < w; x += 8 {
 					if vertical && x == 0 {
 						continue
+					}
+
+					// 两组 4x4 子块都不在 TU/PU 边界时边界强度恒为 0，
+					// 在行循环内先行剪枝避免进入 deblockEdge 的调用与投影准备。
+					qi := (y>>2)*d.mvWidth + x>>2
+					if vertical {
+						if !d.blk[qi].tuV && !d.blk[qi].puV {
+							if y+4 >= hPic || (!d.blk[qi+d.mvWidth].tuV && !d.blk[qi+d.mvWidth].puV) {
+								continue
+							}
+						}
+					} else if !d.blk[qi].tuH && !d.blk[qi].puH {
+						if x+4 >= w || (!d.blk[qi+1].tuH && !d.blk[qi+1].puH) {
+							continue
+						}
 					}
 
 					d.deblockEdge(x, y, vertical, scratch)
