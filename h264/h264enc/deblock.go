@@ -73,6 +73,16 @@ func deblockStrengthView(par *deblockParamsT) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(&par.strength32[0])), 32)
 }
 
+// ldb/stb 以基址指针访问宏块邻域(允许负偏移)，消除滤波热循环中的逐次
+// 切片边界检查；调用契约与 buf[base+k] 完全一致。
+func ldb(p unsafe.Pointer, idx int) int {
+	return int(*(*uint8)(unsafe.Add(p, idx)))
+}
+
+func stb(p unsafe.Pointer, idx int, v int) {
+	*(*uint8)(unsafe.Add(p, idx)) = uint8(v)
+}
+
 // deblockChroma 对一条色度边界(p0|q0)执行 2 像素宽滤波(对应 C deblock_chroma,行 5754-5786)。
 // step 为像素步进:垂直边界调用传 1,水平边界调用传平面行跨度;
 // thr/strength 为该边界的 TC0 与强度值。强度 0 直接返回,strength<4 走常规修正,
@@ -110,18 +120,19 @@ func deblockChroma(buf []uint8, base int, step int, alpha int, beta int, thr int
 // (abs(...)-thr) 连位与判负的技巧等价于三个平坦性条件同时成立,按位保真翻译。
 // sp/sq 为 (ap-beta)>>31 的符号掩码(ap<beta 时为 -1),用于旁路 p2/q2 修正项。
 func deblockLumaV(buf []uint8, base int, stride int, alpha int, beta int, pthr []uint8, pstr []uint8) {
+	pb := unsafe.Pointer(unsafe.SliceData(buf))
 	for i := 0; i < 4; i++ {
 		if pstr[i] != 0 {
 			thr := int(pthr[i])
 			for cloop := 4; cloop != 0; cloop-- {
-				p1 := int(buf[base-2])
-				p0 := int(buf[base-1])
-				q0 := int(buf[base])
-				q1 := int(buf[base+1])
+				p1 := ldb(pb, base-2)
+				p0 := ldb(pb, base-1)
+				q0 := ldb(pb, base)
+				q1 := ldb(pb, base+1)
 
 				if ((deblockAbs(p0-q0) - alpha) & (deblockAbs(p1-p0) - beta) & (deblockAbs(q1-q0) - beta)) < 0 {
-					p2 := int(buf[base-3])
-					q2 := int(buf[base+2])
+					p2 := ldb(pb, base-3)
+					q2 := ldb(pb, base+2)
 					ap := deblockAbs(p2 - p0)
 					aq := deblockAbs(q2 - q0)
 					delta := (((q0-p0)*4 + (p1 - q1) + 4) >> 3)
@@ -130,14 +141,14 @@ func deblockLumaV(buf []uint8, base int, stride int, alpha int, beta int, pthr [
 					sq := (aq - beta) >> 31
 					d2 := (((p2 + ((p0 + q0 + 1) >> 1)) >> 1) - p1) & sp
 					d2 = clipRange(thr, d2)
-					buf[base-2] = uint8(p1 + d2)
+					stb(pb, base-2, p1+d2)
 					d2 = (((q2 + ((p0 + q0 + 1) >> 1)) >> 1) - q1) & sq
 					d2 = clipRange(thr, d2)
-					buf[base+1] = uint8(q1 + d2)
+					stb(pb, base+1, q1+d2)
 					tC := thr - sp - sq
 					delta = clipRange(tC, delta)
-					buf[base-1] = byteclipDeblock(p0 + delta)
-					buf[base] = byteclipDeblock(q0 - delta)
+					stb(pb, base-1, int(byteclipDeblock(p0+delta)))
+					stb(pb, base, int(byteclipDeblock(q0-delta)))
 				}
 				base += stride
 			}
@@ -152,11 +163,12 @@ func deblockLumaV(buf []uint8, base int, stride int, alpha int, beta int, pthr [
 // 连带修正 p2/p3、q2/q3;short_p/short_q 的累加展开式与 C 逐项一致
 // (等价于标准 8 抽头平均 (2p3+3p2+p1+p0+q0+4)>>3 等,保留 C 的合并写法)。
 func deblockLumaHS4(buf []uint8, base int, stride int, alpha int, beta int) {
+	pb := unsafe.Pointer(unsafe.SliceData(buf))
 	for cloop := 16; cloop != 0; cloop-- {
-		p1 := int(buf[base-2*stride])
-		p0 := int(buf[base-1*stride])
-		q0 := int(buf[base])
-		q1 := int(buf[base+1*stride])
+		p1 := ldb(pb, base-2*stride)
+		p0 := ldb(pb, base-1*stride)
+		q0 := ldb(pb, base)
+		q1 := ldb(pb, base+1*stride)
 		absP0Q0 := deblockAbs(p0 - q0)
 		absP1P0 := deblockAbs(p1 - p0)
 		absQ1Q0 := deblockAbs(q1 - q0)
@@ -165,29 +177,29 @@ func deblockLumaHS4(buf []uint8, base int, stride int, alpha int, beta int) {
 			shortQ := (2*q1 + q0 + p1 + 2)
 
 			if absP0Q0 < ((alpha >> 2) + 2) {
-				p2 := int(buf[base-3*stride])
-				q2 := int(buf[base+2*stride])
+				p2 := ldb(pb, base-3*stride)
+				q2 := ldb(pb, base+2*stride)
 				ap := deblockAbs(p2 - p0)
 				aq := deblockAbs(q2 - q0)
 				if ap < beta {
 					t := p2 + p1 + p0 + q0 + 2
-					p3 := int(buf[base-4*stride])
+					p3 := ldb(pb, base-4*stride)
 					shortP += t - p1 + q0
 					shortP >>= 1
-					buf[base-2*stride] = uint8(t >> 2)
-					buf[base-3*stride] = uint8((2*p3 + 2*p2 + t + 2) >> 3)
+					stb(pb, base-2*stride, t>>2)
+					stb(pb, base-3*stride, (2*p3+2*p2+t+2)>>3)
 				}
 				if aq < beta {
 					t := q2 + q1 + p0 + q0 + 2
-					q3 := int(buf[base+3*stride])
+					q3 := ldb(pb, base+3*stride)
 					shortQ += (t - q1 + p0)
 					shortQ >>= 1
-					buf[base+1*stride] = uint8(t >> 2)
-					buf[base+2*stride] = uint8((2*q3 + 2*q2 + t + 2) >> 3)
+					stb(pb, base+1*stride, t>>2)
+					stb(pb, base+2*stride, (2*q3+2*q2+t+2)>>3)
 				}
 			}
-			buf[base-1*stride] = uint8(shortP >> 2)
-			buf[base] = uint8(shortQ >> 2)
+			stb(pb, base-1*stride, shortP>>2)
+			stb(pb, base, shortQ>>2)
 		}
 		base++
 	}
@@ -197,33 +209,34 @@ func deblockLumaHS4(buf []uint8, base int, stride int, alpha int, beta int) {
 // 整列 16 行逐行处理,行推进 base+=stride;p/q 两侧独立判定,ap/aq<beta 时
 // 滤波扩展到 p2/p3、q2/q3,否则仅修正紧邻边界的一像素。
 func deblockLumaVS4(buf []uint8, base int, stride int, alpha int, beta int) {
+	pb := unsafe.Pointer(unsafe.SliceData(buf))
 	for cloop := 16; cloop != 0; cloop-- {
-		p2 := int(buf[base-3])
-		p1 := int(buf[base-2])
-		p0 := int(buf[base-1])
-		q0 := int(buf[base])
-		q1 := int(buf[base+1])
-		q2 := int(buf[base+2])
+		p2 := ldb(pb, base-3)
+		p1 := ldb(pb, base-2)
+		p0 := ldb(pb, base-1)
+		q0 := ldb(pb, base)
+		q1 := ldb(pb, base+1)
+		q2 := ldb(pb, base+2)
 		if deblockAbs(p0-q0) < alpha && deblockAbs(p1-p0) < beta && deblockAbs(q1-q0) < beta {
 			ap := deblockAbs(p2 - p0)
 			aq := deblockAbs(q2 - q0)
 
 			if ap < beta && deblockAbs(p0-q0) < ((alpha>>2)+2) {
-				p3 := int(buf[base-4])
-				buf[base-1] = uint8((p2 + 2*p1 + 2*p0 + 2*q0 + q1 + 4) >> 3)
-				buf[base-2] = uint8((p2 + p1 + p0 + q0 + 2) >> 2)
-				buf[base-3] = uint8((2*p3 + 3*p2 + p1 + p0 + q0 + 4) >> 3)
+				p3 := ldb(pb, base-4)
+				stb(pb, base-1, (p2+2*p1+2*p0+2*q0+q1+4)>>3)
+				stb(pb, base-2, (p2+p1+p0+q0+2)>>2)
+				stb(pb, base-3, (2*p3+3*p2+p1+p0+q0+4)>>3)
 			} else {
-				buf[base-1] = uint8((2*p1 + p0 + q1 + 2) >> 2)
+				stb(pb, base-1, (2*p1+p0+q1+2)>>2)
 			}
 
 			if aq < beta && deblockAbs(p0-q0) < ((alpha>>2)+2) {
-				q3 := int(buf[base+3])
-				buf[base] = uint8((q2 + 2*q1 + 2*q0 + 2*p0 + p1 + 4) >> 3)
-				buf[base+1] = uint8((q2 + q1 + p0 + q0 + 2) >> 2)
-				buf[base+2] = uint8((2*q3 + 3*q2 + q1 + q0 + p0 + 4) >> 3)
+				q3 := ldb(pb, base+3)
+				stb(pb, base, (q2+2*q1+2*q0+2*p0+p1+4)>>3)
+				stb(pb, base+1, (q2+q1+p0+q0+2)>>2)
+				stb(pb, base+2, (2*q3+3*q2+q1+q0+p0+4)>>3)
 			} else {
-				buf[base] = uint8((2*q1 + q0 + p1 + 2) >> 2)
+				stb(pb, base, (2*q1+q0+p1+2)>>2)
 			}
 		}
 		base += stride
@@ -234,18 +247,19 @@ func deblockLumaVS4(buf []uint8, base int, stride int, alpha int, beta int) {
 // base 为边界首行首像素索引,pthr/pstr 为 4 行各自的 TC0 与强度;每行向右处理 4 列,
 // 列推进 base++。与 deblockLumaV 同构,仅像素步进方向不同(sp/sq 计算顺序与 C 一致)。
 func deblockLumaH(buf []uint8, base int, stride int, alpha int, beta int, pthr []uint8, pstr []uint8) {
+	pb := unsafe.Pointer(unsafe.SliceData(buf))
 	for i := 0; i < 4; i++ {
 		if pstr[i] != 0 {
 			thr := int(pthr[i])
 			for cloop := 4; cloop != 0; cloop-- {
-				p1 := int(buf[base-2*stride])
-				p0 := int(buf[base-1*stride])
-				q0 := int(buf[base])
-				q1 := int(buf[base+1*stride])
+				p1 := ldb(pb, base-2*stride)
+				p0 := ldb(pb, base-1*stride)
+				q0 := ldb(pb, base)
+				q1 := ldb(pb, base+1*stride)
 
 				if ((deblockAbs(p0-q0) - alpha) & (deblockAbs(p1-p0) - beta) & (deblockAbs(q1-q0) - beta)) < 0 {
-					p2 := int(buf[base-3*stride])
-					q2 := int(buf[base+2*stride])
+					p2 := ldb(pb, base-3*stride)
+					q2 := ldb(pb, base+2*stride)
 					ap := deblockAbs(p2 - p0)
 					aq := deblockAbs(q2 - q0)
 					delta := (((q0-p0)*4 + (p1 - q1) + 4) >> 3)
@@ -253,18 +267,18 @@ func deblockLumaH(buf []uint8, base int, stride int, alpha int, beta int, pthr [
 					sp := (ap - beta) >> 31
 					d2 := (((p2 + ((p0 + q0 + 1) >> 1)) >> 1) - p1) & sp
 					d2 = clipRange(thr, d2)
-					buf[base-2*stride] = uint8(p1 + d2)
+					stb(pb, base-2*stride, p1+d2)
 
 					sq := (aq - beta) >> 31
 					d2 = (((q2 + ((p0 + q0 + 1) >> 1)) >> 1) - q1) & sq
 					d2 = clipRange(thr, d2)
-					buf[base+1*stride] = uint8(q1 + d2)
+					stb(pb, base+1*stride, q1+d2)
 
 					tC := thr - sp - sq
 					delta = clipRange(tC, delta)
 
-					buf[base-1*stride] = byteclipDeblock(p0 + delta)
-					buf[base] = byteclipDeblock(q0 - delta)
+					stb(pb, base-1*stride, int(byteclipDeblock(p0+delta)))
+					stb(pb, base, int(byteclipDeblock(q0-delta)))
 				}
 				base++
 			}
@@ -278,21 +292,21 @@ func deblockLumaH(buf []uint8, base int, stride int, alpha int, beta int, pthr [
 // step=1 滤波体内联展开,消除逐行函数调用;thr/str 按行号 i>>1 索引,
 // 即上下两个 4 行段共用一组参数。滤波逻辑与 deblockChroma 逐句一致,输出逐字节相同。
 func deblockChromaV(buf []uint8, base int, stride int, a int, b int, thr []uint8, str []uint8) {
+	pb := unsafe.Pointer(unsafe.SliceData(buf))
 	for i := 0; i < 8; i++ {
 		if s := int(str[i>>1]); s != 0 {
-			// deblockChroma step=1 内联:p1/p0/q0/q1 位于 base-2/-1/0/+1
-			p1 := int(buf[base-2])
-			p0 := int(buf[base-1])
-			q0 := int(buf[base])
-			q1 := int(buf[base+1])
+			p1 := ldb(pb, base-2)
+			p0 := ldb(pb, base-1)
+			q0 := ldb(pb, base)
+			q1 := ldb(pb, base+1)
 			if deblockAbs(p0-q0) < a && deblockAbs(p1-p0) < b && deblockAbs(q1-q0) < b {
 				if s < 4 {
 					delta := clipRange(int(thr[i>>1])+1, ((q0-p0)*4+(p1-q1)+4)>>3)
-					buf[base-1] = byteclipDeblock(p0 + delta)
-					buf[base] = byteclipDeblock(q0 - delta)
+					stb(pb, base-1, int(byteclipDeblock(p0+delta)))
+					stb(pb, base, int(byteclipDeblock(q0-delta)))
 				} else {
-					buf[base-1] = uint8((2*p1 + p0 + q1 + 2) >> 2)
-					buf[base] = uint8((2*q1 + q0 + p1 + 2) >> 2)
+					stb(pb, base-1, (2*p1+p0+q1+2)>>2)
+					stb(pb, base, (2*q1+q0+p1+2)>>2)
 				}
 			}
 		}
@@ -304,21 +318,21 @@ func deblockChromaV(buf []uint8, base int, stride int, a int, b int, thr []uint8
 // step=stride 滤波体内联展开,消除逐列函数调用;thr/str 按列号 i>>1 索引,
 // 即左右两个 4 列段共用一组参数。滤波逻辑与 deblockChroma 逐句一致,输出逐字节相同。
 func deblockChromaH(buf []uint8, base int, stride int, a int, b int, thr []uint8, str []uint8) {
+	pb := unsafe.Pointer(unsafe.SliceData(buf))
 	for i := 0; i < 8; i++ {
 		if s := int(str[i>>1]); s != 0 {
-			// deblockChroma step=stride 内联:p1/p0/q0/q1 位于 base∓2*stride/-stride/0/+stride
-			p1 := int(buf[base-2*stride])
-			p0 := int(buf[base-stride])
-			q0 := int(buf[base])
-			q1 := int(buf[base+stride])
+			p1 := ldb(pb, base-2*stride)
+			p0 := ldb(pb, base-stride)
+			q0 := ldb(pb, base)
+			q1 := ldb(pb, base+stride)
 			if deblockAbs(p0-q0) < a && deblockAbs(p1-p0) < b && deblockAbs(q1-q0) < b {
 				if s < 4 {
 					delta := clipRange(int(thr[i>>1])+1, ((q0-p0)*4+(p1-q1)+4)>>3)
-					buf[base-stride] = byteclipDeblock(p0 + delta)
-					buf[base] = byteclipDeblock(q0 - delta)
+					stb(pb, base-stride, int(byteclipDeblock(p0+delta)))
+					stb(pb, base, int(byteclipDeblock(q0-delta)))
 				} else {
-					buf[base-stride] = uint8((2*p1 + p0 + q1 + 2) >> 2)
-					buf[base] = uint8((2*q1 + q0 + p1 + 2) >> 2)
+					stb(pb, base-stride, (2*p1+p0+q1+2)>>2)
+					stb(pb, base, (2*q1+q0+p1+2)>>2)
 				}
 			}
 		}
