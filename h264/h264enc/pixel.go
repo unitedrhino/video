@@ -210,17 +210,19 @@ func qpelAverageWhAlign(src0 []uint8, src1 []uint8, dst []uint8, wh Point) {
 // buf 为参考 plane 完整缓冲,off 为块首偏移(需预留滤波窗口的 guard 余量);
 // dst 行宽固定 16。对应 C h264e_qpel_interpolate_luma(行 6624-6676)。
 // 平均分支依赖 16×16 整块(C 中为 assert,裁剪版省略)。
+// 热路径优化:整数 MV(位图 1)时直接走 copyWh,先于 scratch 的栈分配;
+// Go 编译器据此把该函数其余路径的 [256]uint8 栈零初始化也前移为仅非整数
+// MV 分支承担,整数拷贝调用成为无栈开销的叶调用。
 func qpelInterpolateLuma(buf []uint8, off, srcStride int, dst []uint8, wh Point, dxdy Point) {
-	var scratch [16 * 16]uint8
 	// pos 位图:bit(x + 4*y) 置位,枚举 4×4 小数相位;见 C 头部注释的路径表
 	pos := uint32(1) << uint(int32(dxdy.X)+4*int32(dxdy.Y))
-	dstused := 0
-
 	if pos == 1 {
-		// 整数 MV:整块拷贝
+		// 整数 MV:整块拷贝(最高频路径,零额外内存访问)
 		copyWh(buf[off:], srcStride, dst, int(wh.X), int(wh.Y))
 		return
 	}
+	var scratch [16 * 16]uint8
+	dstused := 0
 	if pos&0xe0ee != 0 { // 1110 0000 1110 1110:含水平分量
 		d := 0
 		if pos&0xe000 != 0 {

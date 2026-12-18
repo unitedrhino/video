@@ -1,5 +1,9 @@
 package h264enc
 
+import (
+	"math/bits"
+)
+
 // 运动估计与帧间模式决策(对应 minih264e.h 行 9702-10321 的 Inter mode encoding 段)。
 //
 // 主要内容:
@@ -45,54 +49,77 @@ func interpolateLuma(ref []uint8, refOff int, stride int, mv Point, wh Point, ds
 // (typ&2 决定水平 8/4、typ&1 决定垂直 8/4;skip 时固定 8x8),
 // 逐子块取自身 MV 的整像素部分定位参考、低 3 位(C &= 0x00070007)为分数;
 // dst 布局按 16 像素行距排布(C enc->ptest + (i-1)*8 + 16*y + x)。
+// 热路径优化:子块尺寸与计数在进入前先算好(典型 2 平面 × 1~4 子块),
+// 平面原点、行距与 ptest 基址提升为循环不变量;整数 MV 直接整块拷贝,
+// 免插值;qpelInterpolateChroma 为包内小函数,直接调用省去接口层。
 func interpolateChroma(enc *encoderT, mv Point) {
-	for i := 1; i < 3; i++ {
-		var wh Point
-		part := 0
-		x := 0
-		y := 0
+	// 子块宽高由划分类型决定;skip(-1)一律 8x8
+	wh := Point{X: 8, Y: 8}
+	if enc.mb.typ != -1 {
 		if enc.mb.typ&2 != 0 {
 			wh.X = 4
-		} else {
-			wh.X = 8
 		}
 		if enc.mb.typ&1 != 0 {
 			wh.Y = 4
-		} else {
-			wh.Y = 8
 		}
-		if enc.mb.typ == -1 { // skip: 无论类型一律 8x8
-			wh.X, wh.Y = 8, 8
-		}
-
-		for ; ; part++ {
-			mv = mbAbsMv(enc, enc.mb.mv[part])
-			ref := enc.ref.Yuv[i][planeOrigin(&enc.ref, i)+((int(mv.Y)>>3)+y)*enc.ref.Stride[i]+(int(mv.X)>>3)+x:]
-			mv.X &= 7
-			mv.Y &= 7
-			qpelInterpolateChroma(ref, enc.ref.Stride[i], enc.ptest[(i-1)*8+16*y+x:], wh, mv)
-			x = (x + int(wh.X)) & 7
-			if x == 0 {
-				y = (y + int(wh.Y)) & 7
-				if y == 0 {
-					break
+	}
+	// 子块网格计数:色度宏块为 8×8 像素,C 循环以 (x+wh.X)&7 回绕,
+	// 等价于每方向 8/wh.X 个子块(wh.X∈{4,8} 且整除 8)
+	nx := 8 / int(wh.X)
+	ny := 8 / int(wh.Y)
+	for i := 1; i < 3; i++ {
+		refBase := enc.ref.Yuv[i]
+		stride := enc.ref.Stride[i]
+		origin := planeOrigin(&enc.ref, i)
+		dstBase := enc.ptest[(i-1)*8:]
+		x, y := 0, 0
+		for py := 0; py < ny; py++ {
+			for px := 0; px < nx; px++ {
+				mva := mbAbsMv(enc, enc.mb.mv[py*nx+px])
+				ref := refBase[origin+((int(mva.Y)>>3)+y)*stride+(int(mva.X)>>3)+x:]
+				mva.X &= 7
+				mva.Y &= 7
+				if mva.X|mva.Y == 0 {
+					// 整数 MV:整块拷贝,免双线性混合
+					copyWh(ref, stride, dstBase[16*y+x:], int(wh.X), int(wh.Y))
+				} else {
+					qpelInterpolateChroma(ref, stride, dstBase[16*y+x:], wh, mva)
 				}
+				x += int(wh.X)
 			}
+			x = 0
+			y += int(wh.Y)
 		}
 	}
 }
 
 // meMvCost 计算 MV 相对预测器的码率代价(拉格朗日加权)。
 // 对应 C me_mv_cost(行 9749-9753):deltas 的 SE golomb 位数 × g_lambda_mv_q4 >> 4。
+// 热路径内联优化:bitsizeUe 的 clz 循环以 bits.Len32 等价替换(值非零时
+// 32-clz32(v) 即位长,v+1==0 的回绕行为也一致),消除每候选点的循环调用。
 func meMvCost(mv Point, mvPred Point, qp int) int {
-	nb := bitsSe(int(mv.X)-int(mvPred.X)) + bitsSe(int(mv.Y)-int(mvPred.Y))
+	dx := int(mv.X) - int(mvPred.X)
+	dy := int(mv.Y) - int(mvPred.Y)
+	svx := int32(2*int32(dx) - 1)
+	svy := int32(2*int32(dy) - 1)
+	svx ^= svx >> 31
+	svy ^= svy >> 31
+	nb := 2*bits.Len32(uint32(svx+1)) - 1 + 2*bits.Len32(uint32(svy+1)) - 1
 	return nb * int(lambdaMvQ4[qp]) >> 4
 }
 
 // meMvCandCost 计算 MV 候选点的代价。
 // 对应 C 宏 me_mv_cand_cost(行 9758),当前与 me_mv_cost 同一实现。
+// 直接内联同一表达式,避免多一层调用帧。
 func meMvCandCost(mv Point, mvPred Point, qp int) int {
-	return meMvCost(mv, mvPred, qp)
+	dx := int(mv.X) - int(mvPred.X)
+	dy := int(mv.Y) - int(mvPred.Y)
+	svx := int32(2*int32(dx) - 1)
+	svy := int32(2*int32(dy) - 1)
+	svx ^= svx >> 31
+	svy ^= svy >> 31
+	nb := 2*bits.Len32(uint32(svx+1)) - 1 + 2*bits.Len32(uint32(svy+1)) - 1
+	return nb * int(lambdaMvQ4[qp]) >> 4
 }
 
 // meSearchDiamond 小菱形整像素搜索 + 可选 1/4 像素细化,返回最优 SAD 代价。
@@ -124,10 +151,10 @@ restart:
 	dir = 0      // 从 dir2mv[0] 方向开始梯度下降
 	cloop = 4    // 尝试 4 个方向
 	dirPrev = -1 // 尚未移动
-	for i := range sadCache {
-		sadCache[i] = 0xffff
-	}
+	sadCache[0], sadCache[1], sadCache[2], sadCache[3] = 0xffff, 0xffff, 0xffff, 0xffff
+	sadCache[4], sadCache[5], sadCache[6], sadCache[7] = 0xffff, 0xffff, 0xffff, 0xffff
 
+	// 菱形主循环:每步尝试 dir2mv[dir] 方向,邻域 SAD 缓存语义与 C 一致。
 	for {
 		v := mvAdd(*mv, dir2mv[dir])
 		if mvInRect(v, rng) && sadCache[dir] == 0xffff {
@@ -190,7 +217,9 @@ restart:
 	interpolateLuma(ref, refOff, rowbytes, *mv, wh, mbStore[store:]) // 整像素直接拷贝
 	*ppbest = store
 
-	// 1/4 像素搜索:speed < 9 且 MV 处于插值安全范围时执行；近静态块保留整数预测。
+	// 1/4 像素搜索:7 个测试点(02/01/20/10/11/22/12)的生成路径固定,
+	// 手动展开消去 switch 分发与循环计数;插值/平均与 SAD 调用顺序保持
+	// 原序,数值与循环版完全一致。
 	if enc.runParam.EncodeSpeed < 9 && (!enc.runParam.SkipSAD || minSad > subpelStaticSADThreshold) && mvInRect(*mv, &enc.frame.mvQpelLimit) {
 		vbest := *mv
 		pbest := store
@@ -230,69 +259,91 @@ restart:
 		//     secondary
 		vdiag = mvAdd(primaryQpel, secondaryQpel)
 
-		for i := 0; i < 7; i++ {
-			var ptest int
-			var v Point
-			switch i {
-			case 0:
-				// 02 = 主方向半 pel 插值
-				v = mvAdd(*mv, mvAdd(primaryQpel, primaryQpel))
-				ptest = hpel1
-				interpolateLuma(ref, refOff, rowbytes, v, wh, mbStore[ptest:])
-			case 1:
-				// 01 q-pel = (00 + 02)/2
-				v = mvAdd(*mv, primaryQpel)
-				ptest = hpel
-				qpelAverageWhAlign(mbStore[store:], mbStore[hpel1:], mbStore[ptest:], wh)
-			case 2:
-				// 20 = 次方向半 pel 插值
-				v = mvAdd(*mv, mvAdd(secondaryQpel, secondaryQpel))
-				ptest = hpel2
-				interpolateLuma(ref, refOff, rowbytes, v, wh, mbStore[ptest:])
-			case 3:
-				// 10 q-pel = (00 + 20)/2
-				hpel = store + storeBytes
-				if pbest == hpel {
-					hpel = store
-				}
-				v = mvAdd(*mv, secondaryQpel)
-				ptest = hpel
-				qpelAverageWhAlign(mbStore[store:], mbStore[hpel2:], mbStore[ptest:], wh)
-			case 4:
-				// 11 q-pel = (02 + 20)/2
-				hpel = store + storeBytes
-				if pbest == hpel {
-					hpel = store
-				}
-				v = mvAdd(*mv, vdiag)
-				ptest = hpel
-				qpelAverageWhAlign(mbStore[hpel1:], mbStore[hpel2:], mbStore[ptest:], wh)
-			case 5:
-				// 22 = 中心半 pel 插值
-				if pbest == hpel2 {
-					hpel2 = store
-					hpel = store + storeBytes
-				}
-				v = mvAdd(*mv, mvAdd(vdiag, vdiag))
-				ptest = hpel2
-				interpolateLuma(ref, refOff, rowbytes, v, wh, mbStore[ptest:])
-			case 6:
-				// 12 q-pel = (02 + 22)/2
-				hpel = store + storeBytes
-				if pbest == hpel {
-					hpel = store
-				}
-				v = mvAdd(*mv, mvAdd(primaryQpel, vdiag))
-				ptest = hpel
-				qpelAverageWhAlign(mbStore[hpel2:], mbStore[hpel1:], mbStore[ptest:], wh)
-			}
-
-			sadTest = sadMbUnlaignWh(mbStore[ptest:], 16, b, wh) + meMvCost(v, mvPred, qp)
-			if sadTest < minSad {
-				minSad = sadTest
-				vbest = v
-				pbest = ptest
-			}
+		// i=0:02 = 主方向半 pel 插值
+		v := mvAdd(*mv, mvAdd(primaryQpel, primaryQpel))
+		ptest := hpel1
+		interpolateLuma(ref, refOff, rowbytes, v, wh, mbStore[ptest:])
+		sadTest = sadMbUnlaignWh(mbStore[ptest:], 16, b, wh) + meMvCost(v, mvPred, qp)
+		if sadTest < minSad {
+			minSad = sadTest
+			vbest = v
+			pbest = ptest
+		}
+		// i=1:01 q-pel = (00 + 02)/2
+		v = mvAdd(*mv, primaryQpel)
+		ptest = hpel
+		qpelAverageWhAlign(mbStore[store:], mbStore[hpel1:], mbStore[ptest:], wh)
+		sadTest = sadMbUnlaignWh(mbStore[ptest:], 16, b, wh) + meMvCost(v, mvPred, qp)
+		if sadTest < minSad {
+			minSad = sadTest
+			vbest = v
+			pbest = ptest
+		}
+		// i=2:20 = 次方向半 pel 插值
+		v = mvAdd(*mv, mvAdd(secondaryQpel, secondaryQpel))
+		ptest = hpel2
+		interpolateLuma(ref, refOff, rowbytes, v, wh, mbStore[ptest:])
+		sadTest = sadMbUnlaignWh(mbStore[ptest:], 16, b, wh) + meMvCost(v, mvPred, qp)
+		if sadTest < minSad {
+			minSad = sadTest
+			vbest = v
+			pbest = ptest
+		}
+		// i=3:10 q-pel = (00 + 20)/2
+		hpel = store + storeBytes
+		if pbest == hpel {
+			hpel = store
+		}
+		v = mvAdd(*mv, secondaryQpel)
+		ptest = hpel
+		qpelAverageWhAlign(mbStore[store:], mbStore[hpel2:], mbStore[ptest:], wh)
+		sadTest = sadMbUnlaignWh(mbStore[ptest:], 16, b, wh) + meMvCost(v, mvPred, qp)
+		if sadTest < minSad {
+			minSad = sadTest
+			vbest = v
+			pbest = ptest
+		}
+		// i=4:11 q-pel = (02 + 20)/2
+		hpel = store + storeBytes
+		if pbest == hpel {
+			hpel = store
+		}
+		v = mvAdd(*mv, vdiag)
+		ptest = hpel
+		qpelAverageWhAlign(mbStore[hpel1:], mbStore[hpel2:], mbStore[ptest:], wh)
+		sadTest = sadMbUnlaignWh(mbStore[ptest:], 16, b, wh) + meMvCost(v, mvPred, qp)
+		if sadTest < minSad {
+			minSad = sadTest
+			vbest = v
+			pbest = ptest
+		}
+		// i=5:22 = 中心半 pel 插值
+		if pbest == hpel2 {
+			hpel2 = store
+			hpel = store + storeBytes
+		}
+		v = mvAdd(*mv, mvAdd(vdiag, vdiag))
+		ptest = hpel2
+		interpolateLuma(ref, refOff, rowbytes, v, wh, mbStore[ptest:])
+		sadTest = sadMbUnlaignWh(mbStore[ptest:], 16, b, wh) + meMvCost(v, mvPred, qp)
+		if sadTest < minSad {
+			minSad = sadTest
+			vbest = v
+			pbest = ptest
+		}
+		// i=6:12 q-pel = (02 + 22)/2
+		hpel = store + storeBytes
+		if pbest == hpel {
+			hpel = store
+		}
+		v = mvAdd(*mv, mvAdd(primaryQpel, vdiag))
+		ptest = hpel
+		qpelAverageWhAlign(mbStore[hpel2:], mbStore[hpel1:], mbStore[ptest:], wh)
+		sadTest = sadMbUnlaignWh(mbStore[ptest:], 16, b, wh) + meMvCost(v, mvPred, qp)
+		if sadTest < minSad {
+			minSad = sadTest
+			vbest = v
+			pbest = ptest
 		}
 
 		*mv = vbest
@@ -319,18 +370,20 @@ func meMvSetRange(pnt *Point, rng *Rectangle, mvLimit *Rectangle, mby int) {
 // meMvRefineCand 对 MV 候选列表做 1/4 像素取整并去重,返回去重后数量。
 // 对应 C me_mv_refine_cand(行 9995-10015):首元素原地取整,其余与前缀
 // 逐一比较(mv_equal),未重复才保留。
+// 热路径优化:mvRoundQpel 展开为内联移位,比较用 X/Y 字段直比。
 func meMvRefineCand(p []Point, n int) int {
-	p[0] = mvRoundQpel(p[0])
+	p[0] = Point{X: int16((int(p[0].X) + 1) &^ 3), Y: int16((int(p[0].Y) + 1) &^ 3)}
 	k := 1
 	for j := 1; j < n; j++ {
-		mv := mvRoundQpel(p[j])
-		i := 0
-		for ; i < k; i++ {
-			if mvEqual(mv, p[i]) {
+		mv := Point{X: int16((int(p[j].X) + 1) &^ 3), Y: int16((int(p[j].Y) + 1) &^ 3)}
+		dup := false
+		for i := 0; i < k; i++ {
+			if mv == p[i] {
+				dup = true
 				break
 			}
 		}
-		if i == k {
+		if !dup {
 			p[k] = mv
 			k++
 		}
