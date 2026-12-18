@@ -1,39 +1,42 @@
 //go:build amd64 && !noasm
 
 // 文件说明：sadBlock 的 amd64 汇编桥接(w==16 快速路径,PSADBW 实现)。
-// 支持 AVX2 时由包装函数分派到 YMM 多行打包内核,数值与 SSE2 路径一致。
+// 支持硬件 AVX2 时由包装函数分派到 VEX 双行展开内核,数值与 SSE2 路径一致。
 package h264enc
 
 import "golang.org/x/sys/cpu"
 
 // sadBlockSSE2Asm 计算宽 16、高 h 的两块 8bit 像素 SAD(绝对差之和),
 // a/b 为块首指针,aStride/bStride 为行距;数值与纯 Go 逐像素版一致。
-// 为 SSE2 基线路径,在无 AVX2 的主机上由 sadBlockAsm 直接调用。
+// 为 SSE2 基线路径,在无 AVX 的主机或矮块上由 sadBlockAsm 直接调用。
 //
 //go:noescape
 func sadBlockSSE2Asm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) int
 
-// sadBlockH16Asm 宽 16 SAD 的 AVX2 四行打包路径:相邻两行经 VINSERTI128
-// 装入 YMM 低/高 128 位,单次 VPSADBW 同时得两行,循环一次推进 4 行,
-// 块尾(≤3 行)按 2 行+1 行回退;每 lane 贡献 ≤ 2040、64 位累加不溢出,
-// 结果与逐行 SSE2 版完全一致。
+// sadBlockH16Asm 宽 16 SAD 的 AVX(VEX 编码)双行展开路径:每次迭代
+// 处理相邻两行并先按 16 位 lane 相加再宽化累加,奇数行由尾部单行处理,
+// 结果与逐行 SSE2 版完全一致(PSADBW 每 lane 和 ≤ 8*255,不溢出)。
 //
 //go:noescape
 func sadBlockH16Asm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) int
 
 // sadBlock8Asm 计算宽 8、高 h 的两块 8bit 像素 SAD(绝对差之和)。
 // a/b 为块首指针，aStride/bStride 为行距；数值与纯 Go 逐像素版一致。
-// 内部为 AVX2 四行打包路径(高 < 4 等矮块在汇编内按尾行分支处理),
-// 数值与逐行结果一致。
+// 在支持 AVX 且块高充足时走 sadBlock8HAsm 双行路径。
 //
 //go:noescape
 func sadBlock8Asm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) int
 
+// sadBlock8HAsm 宽 8 SAD 的 AVX 双行展开路径,语义同 sadBlockH16Asm。
+//
+//go:noescape
+func sadBlock8HAsm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) int
+
 // avxSadPath 缓存 CPU 的 AVX2 支持位,避免每个小块重复查询代价。
 var avxSadPath = cpu.X86.HasAVX2
 
-// sadBlockAsm 按块高与 CPU 能力分派宽 16 SAD:高 ≥ 8 且支持 AVX2 时
-// 走 YMM 四行打包路径,其余保持原 SSE2 逐行路径;两路径数值完全一致。
+// sadBlockAsm 按块高与 CPU 能力分派宽 16 SAD:高 ≥ 8 且支持 AVX 时
+// 走双行展开路径,其余保持原 SSE2 逐行路径;两路径数值完全一致。
 func sadBlockAsm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) int {
 	if h >= 8 && avxSadPath {
 		return sadBlockH16Asm(a, aStride, b, bStride, h)

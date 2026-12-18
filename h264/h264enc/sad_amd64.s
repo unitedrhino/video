@@ -34,165 +34,113 @@ loop:
 	RET
 
 // func sadBlockH16Asm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) (ret int)
-// 宽 16 的 AVX2 四行打包路径:相邻两行(各 16 字节)经 VINSERTI128 装入 YMM 低/高
-// 128 位,a/b 两侧各一组后单次 VPSADBW 同时得两行 {左半和, 右半和}(每 lane
-// ≤ 2040),VPADDQ 直接 64 位累加,循环每次推进 4 行(两组独立累加器)。
-// 每累加器 lane 贡献次数 ≤ h/4,64 位无溢出,数值与逐行 SSE2 版完全一致;
-// 尾行(0..3 行)按 2 行 + 1 行回退处理。
+// 宽 16 的 AVX(VEX)双行展开:奇偶行分别累加进独立 64 位双 lane 累加器,
+// 规避 16 位合并的溢出管理;PSADBW 每 lane ≤ 2040,32 行内不溢出,
+// 结果与逐行 SSE2 版完全一致。奇数尾行由 sad16_tail 处理。
 TEXT ·sadBlockH16Asm(SB), NOSPLIT, $0-48
 	MOVQ a+0(FP), SI
 	MOVQ aStride+8(FP), DX
 	MOVQ b+16(FP), DI
 	MOVQ bStride+24(FP), CX
 	MOVQ h+32(FP), R9
-	VPXOR Y0, Y0, Y0                  // 组 0(每 4 行前两行)累加器
-	VPXOR Y1, Y1, Y1                  // 组 1(后两行)累加器
-	VPXOR X6, X6, X6                  // 单行尾累加器
+	PXOR X0, X0                       // 偶数行累加器(双 lane)
+	PXOR X7, X7                       // 奇数行累加器(双 lane)
+	CMPQ R9, $2
+	JB sad16_tail
 	MOVQ R9, R10
-	SHRQ $2, R10                      // 完整 4 行组数
-	JZ sad16_tail
-	LEAQ (DX)(DX*1), R11              // R11 = 2×aStride
-	LEAQ (CX)(CX*1), R12              // R12 = 2×bStride
+	SHRQ $1, R10                      // 完整双行组数
 sad16_pair:
-	VMOVUPS (SI), X2
-	VMOVUPS (SI)(DX*1), X3
-	VINSERTI128 $1, X3, Y2, Y2        // Y2 = {a 行 r, a 行 r+1}
-	VMOVUPS (DI), X4
-	VMOVUPS (DI)(CX*1), X5
-	VINSERTI128 $1, X5, Y4, Y4        // Y4 = {b 行 r, b 行 r+1}
-	VPSADBW Y4, Y2, Y2                 // 每 lane = 半行绝对差和 ≤ 2040
-	VPADDQ Y2, Y0, Y0
-	LEAQ (SI)(R11*1), R13             // a 行 r+2
-	LEAQ (DI)(R12*1), R14             // b 行 r+2
-	VMOVUPS (R13), X2
-	VMOVUPS (R13)(DX*1), X3
-	VINSERTI128 $1, X3, Y2, Y2
-	VMOVUPS (R14), X4
-	VMOVUPS (R14)(CX*1), X5
-	VINSERTI128 $1, X5, Y4, Y4
-	VPSADBW Y4, Y2, Y2
-	VPADDQ Y2, Y1, Y1
-	LEAQ (SI)(R11*2), SI              // 前进 4 行
-	LEAQ (DI)(R12*2), DI
+	MOVOU (SI), X1
+	MOVOU (DI), X2
+	PSADBW X2, X1
+	PADDQ X1, X0
+	MOVOU (SI)(DX*1), X3
+	MOVOU (DI)(CX*1), X4
+	PSADBW X4, X3
+	PADDQ X3, X7
+	ADDQ DX, SI
+	ADDQ DX, SI
+	ADDQ CX, DI
+	ADDQ CX, DI
 	DECQ R10
 	JNZ sad16_pair
-	VPADDQ Y1, Y0, Y0
+	PADDQ X7, X0
+	ANDQ $1, R9
+	JZ sad16_done
 sad16_tail:
-	ANDQ $3, R9
-	JZ sad16_done
-	CMPQ R9, $2
-	JB sad16_tail1
-	// 2 行尾:同构 YMM 单组
-	VMOVUPS (SI), X2
-	VMOVUPS (SI)(DX*1), X3
-	VINSERTI128 $1, X3, Y2, Y2
-	VMOVUPS (DI), X4
-	VMOVUPS (DI)(CX*1), X5
-	VINSERTI128 $1, X5, Y4, Y4
-	VPSADBW Y4, Y2, Y2
-	VPADDQ Y2, Y0, Y0
-	ADDQ DX, SI
-	ADDQ DX, SI                      // 2 行尾共消费 2 行
-	ADDQ CX, DI
-	ADDQ CX, DI
-	SUBQ $2, R9
-	JZ sad16_done
-sad16_tail1:
-	VMOVUPS (SI), X2
-	VMOVUPS (DI), X4
-	VPSADBW X4, X2, X2
-	PADDQ X2, X6
+	MOVOU (SI), X1
+	MOVOU (DI), X2
+	PSADBW X2, X1
+	PADDQ X1, X0
 sad16_done:
-	VEXTRACTI128 $1, Y0, X2           // 高 128 = 组 1
-	VEXTRACTI128 $0, Y0, X3           // 低 128 = 组 0
-	PADDQ X2, X3
-	PADDQ X6, X3
-	MOVQ X3, AX
-	PUNPCKHQDQ X3, X3
-	MOVQ X3, CX
+	MOVQ X0, AX
+	PUNPCKHQDQ X0, X0
+	MOVQ X0, CX
 	ADDQ CX, AX
 	MOVQ AX, ret+40(FP)
-	VZEROUPPER
 	RET
 
 // func sadBlock8Asm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) (ret int)
-// 宽 8 的 AVX2 四行打包路径:相邻两行(各 8 字节)经 VINSERTI128 装入 XMM
-// 低/高半,单次 VPSADBW 同时得两行(每 lane ≤ 2040),VPADDQ 直接累加;
-// 循环每次推进 4 行(两组独立 64 位累加器),64 位无溢出,数值与逐行版一致;
-// 尾行(0..3 行)按 2 行 + 1 行回退处理。
+// 每行加载 8 字节，PSADBW 累加无符号字节绝对差。
 TEXT ·sadBlock8Asm(SB), NOSPLIT, $0-48
 	MOVQ a+0(FP), SI
 	MOVQ aStride+8(FP), DX
 	MOVQ b+16(FP), DI
 	MOVQ bStride+24(FP), CX
 	MOVQ h+32(FP), R9
-	VPXOR Y0, Y0, Y0                  // 组 0(每 4 行前两行)累加器
-	VPXOR Y1, Y1, Y1                  // 组 1(后两行)累加器
-	VPXOR X6, X6, X6                  // 单行尾累加器
-	MOVQ R9, R10
-	SHRQ $2, R10                      // 完整 4 行组数
-	JZ sad8_tail
-	LEAQ (DX)(DX*1), R11              // R11 = 2×aStride
-	LEAQ (CX)(CX*1), R12              // R12 = 2×bStride
-sad8_pair:
-	MOVQ (SI), X2
-	MOVQ (SI)(DX*1), X3
-	VINSERTI128 $1, X3, Y2, Y2        // XMM 每半各一行
-	MOVQ (DI), X4
-	MOVQ (DI)(CX*1), X5
-	VINSERTI128 $1, X5, Y4, Y4
-	VPSADBW Y4, Y2, Y2
-	VPADDQ Y2, Y0, Y0
-	LEAQ (SI)(R11*1), R13             // a 行 r+2
-	LEAQ (DI)(R12*1), R14             // b 行 r+2
-	MOVQ (R13), X2
-	MOVQ (R13)(DX*1), X3
-	VINSERTI128 $1, X3, Y2, Y2
-	MOVQ (R14), X4
-	MOVQ (R14)(CX*1), X5
-	VINSERTI128 $1, X5, Y4, Y4
-	VPSADBW Y4, Y2, Y2
-	VPADDQ Y2, Y1, Y1
-	LEAQ (SI)(R11*2), SI              // 前进 4 行
-	LEAQ (DI)(R12*2), DI
-	DECQ R10
-	JNZ sad8_pair
-	VPADDQ Y1, Y0, Y0
-sad8_tail:
-	ANDQ $3, R9
-	JZ sad8_done
-	CMPQ R9, $2
-	JB sad8_tail1
-	// 2 行尾:XMM 单组
-	MOVQ (SI), X2
-	MOVQ (SI)(DX*1), X3
-	VINSERTI128 $1, X3, Y2, Y2
-	MOVQ (DI), X4
-	MOVQ (DI)(CX*1), X5
-	VINSERTI128 $1, X5, Y4, Y4
-	VPSADBW Y4, Y2, Y2
-	VPADDQ Y2, Y0, Y0
+	PXOR X0, X0
+sad8_loop:
+	MOVQ (SI), X1
+	MOVQ (DI), X2
+	PSADBW X2, X1
+	PADDQ X1, X0
 	ADDQ DX, SI
-	ADDQ DX, SI                      // 2 行尾共消费 2 行
 	ADDQ CX, DI
-	ADDQ CX, DI
-	SUBQ $2, R9
-	JZ sad8_done
-sad8_tail1:
-	MOVQ (SI), X2
-	MOVQ (DI), X4
-	VPSADBW X4, X2, X2
-	PADDQ X2, X6
-sad8_done:
-	VEXTRACTI128 $1, Y0, X2           // 高 128 = 组 1
-	VEXTRACTI128 $0, Y0, X3           // 低 128 = 组 0
-	PADDQ X2, X3
-	PADDQ X6, X3
-	MOVQ X3, ret+40(FP)
-	VZEROUPPER
+	DECQ R9
+	JNZ sad8_loop
+	MOVQ X0, ret+40(FP)
 	RET
 
-// func sadBlockHAsm 已并入 sadBlock8Asm 的 YMM 四行打包实现,原双行入口移除。
+// func sadBlock8HAsm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) (ret int)
+// 宽 8 的 AVX 双行展开,语义同 sadBlockH16Asm(双累加器方案)。
+TEXT ·sadBlock8HAsm(SB), NOSPLIT, $0-48
+	MOVQ a+0(FP), SI
+	MOVQ aStride+8(FP), DX
+	MOVQ b+16(FP), DI
+	MOVQ bStride+24(FP), CX
+	MOVQ h+32(FP), R9
+	PXOR X0, X0
+	PXOR X7, X7
+	CMPQ R9, $2
+	JB sad8_tail
+	MOVQ R9, R10
+	SHRQ $1, R10
+sad8_pair:
+	MOVQ (SI), X1
+	MOVQ (DI), X2
+	PSADBW X2, X1
+	PADDQ X1, X0
+	MOVQ (SI)(DX*1), X3
+	MOVQ (DI)(CX*1), X4
+	PSADBW X4, X3
+	PADDQ X3, X7
+	ADDQ DX, SI
+	ADDQ DX, SI
+	ADDQ CX, DI
+	ADDQ CX, DI
+	DECQ R10
+	JNZ sad8_pair
+	PADDQ X7, X0
+	ANDQ $1, R9
+	JZ sad8_done
+sad8_tail:
+	MOVQ (SI), X1
+	MOVQ (DI), X2
+	PSADBW X2, X1
+	PADDQ X1, X0
+sad8_done:
+	MOVQ X0, ret+40(FP)
+	RET
 
 // 半像素滤波系数:8×16-bit 广播 -5、20 与舍入 16(补码)
 GLOBL hpelCoeffs(SB), RODATA|NOPTR, $64
