@@ -31,56 +31,55 @@ const (
 // 重置读写指针,Go 以 src/dst 切片交换等价实现。
 func hadamar4_2d(x []int16) {
 	var tmp [16]int16
-	s := 1
-	sback := 1
-	src := x      // 当前遍的读数组:第一遍读 x
-	dst := tmp[:] // 当前遍的写数组:第一遍写 tmp
-	p := 0        // 读索引(对应 C 指针 p)
-	out := 0      // 写索引(对应 C 指针 out)
-	for {
-		for cloop := 0; cloop < 4; cloop++ {
-			a := int(src[p])
-			p += 4
-			b := int(src[p])
-			p += 4
-			c := int(src[p])
-			p += 4
-			d := int(src[p])
-			p -= 11
-			// SUM_DIF(a, c)
-			t := a + c
-			c = a - c
-			a = t
-			// SUM_DIF(b, d)
-			t = b + d
-			d = b - d
-			b = t
-			// SUM_DIF(a, b)
-			t = a + b
-			b = a - b
-			a = t
-			// SUM_DIF(c, d)
-			t = c + d
-			d = c - d
-			c = t
-
-			dst[out] = int16(a)
-			out += s
-			dst[out] = int16(c)
-			out += s
-			dst[out] = int16(d)
-			out += s
-			dst[out] = int16(b)
-			out += sback
-		}
-		s = 5 - s
-		sback = -11
-		src, dst = dst, src
-		out = 0
-		p = 0
-		if s == 1 {
-			break
-		}
+	// 两遍结构固定为"读列（步长 4）→ 蝶形 → 顺序写行"，定长展开消除
+	// 内层 cloop 的循环变量、指针进退与末轮交换判断（边界由 [16]int16
+	// 定长类型静态保证）。SUM_DIF(a,b) 按 t=a+b; b=a-b; a=t 内联展开。
+	// 第一遍：读 x 的第 c 列（x[c+4r]），按行顺序写 tmp。
+	for c := 0; c < 4; c++ {
+		a := int(x[c])
+		b := int(x[c+4])
+		cc := int(x[c+8])
+		d := int(x[c+12])
+		t := a + cc
+		cc = a - cc
+		a = t
+		t = b + d
+		d = b - d
+		b = t
+		t = a + b
+		b = a - b
+		a = t
+		t = cc + d
+		d = cc - d
+		cc = t
+		tmp[c*4+0] = int16(a)
+		tmp[c*4+1] = int16(cc)
+		tmp[c*4+2] = int16(d)
+		tmp[c*4+3] = int16(b)
+	}
+	// 第二遍：读 tmp 的第 c 列（tmp[c+4r]），结果按列写回 x（s=4 行步长
+	// 与 sback=-11 的写出游标实为同列 4 行，即 x[c+4j]）。
+	for c := 0; c < 4; c++ {
+		a := int(tmp[c])
+		b := int(tmp[c+4])
+		cc := int(tmp[c+8])
+		d := int(tmp[c+12])
+		t := a + cc
+		cc = a - cc
+		a = t
+		t = b + d
+		d = b - d
+		b = t
+		t = a + b
+		b = a - b
+		a = t
+		t = cc + d
+		d = cc - d
+		cc = t
+		x[c] = int16(a)
+		x[c+4] = int16(cc)
+		x[c+8] = int16(d)
+		x[c+12] = int16(b)
 	}
 }
 
@@ -205,37 +204,44 @@ func FwdTransformResidual4x42(inp []uint8, pred []uint8, inpStride int, out []in
 // 输入为 FwdTransformResidual4x42 的转置布局输出,行变换按列读取
 // (pSrc[(i>>2)+k*4])以还原行序;列变换带 (h+32)>>6 的归一化移位。
 func TransformResidual4x4(pSrc []int16) {
-	var tmp [16]int16
-	// 行变换(转置输入,按列读)
-	for i := 0; i < 16; i += 4 {
-		d0 := int(pSrc[(i>>2)+0])
-		d1 := int(pSrc[(i>>2)+4])
-		d2 := int(pSrc[(i>>2)+8])
-		d3 := int(pSrc[(i>>2)+12])
-		e0 := d0 + d2
-		e1 := d0 - d2
-		e2 := (d1 >> 1) - d3
-		e3 := d1 + (d3 >> 1)
-		tmp[i+0] = int16(e0 + e3)
-		tmp[i+1] = int16(e1 + e2)
-		tmp[i+2] = int16(e1 - e2)
-		tmp[i+3] = int16(e0 - e3)
-	}
-	// 列变换(带 1/64 缩放)
-	for i := 0; i < 4; i++ {
-		f0 := int(tmp[i+0])
-		f1 := int(tmp[i+4])
-		f2 := int(tmp[i+8])
-		f3 := int(tmp[i+12])
-		g0 := f0 + f2
-		g1 := f0 - f2
-		g2 := (f1 >> 1) - f3
-		g3 := f1 + (f3 >> 1)
-		pSrc[i+0] = int16((g0 + g3 + 32) >> 6)
-		pSrc[i+4] = int16((g1 + g2 + 32) >> 6)
-		pSrc[i+8] = int16((g1 - g2 + 32) >> 6)
-		pSrc[i+12] = int16((g0 - g3 + 32) >> 6)
-	}
+	// 两遍变换融合：第一遍按行处理转置输入（pSrc[4r..4r+3]），每行 4 个
+	// 中间结果全部保留在寄存器（原 16 格 tmp 数组的 16 写 + 16 读消除）；
+	// 第二遍按分量序号 i 组合各行同位置中间量，原位写回并带 (x+32)>>6。
+	// 行变换蝶形：e0..e3 与列变换蝶形 g0..g3 同构，(h+32)>>6 仅在末级。
+	// 行变换蝶形：原实现按转置输入读 pSrc[(i>>2)+k*4]（i>>2 = 行号 r），
+	// 即第 r 行输入为 pSrc[r], pSrc[r+4], pSrc[r+8], pSrc[r+12]，输出按
+	// 位置 0..3 对应原 tmp[4r..4r+3]。
+	a0, b0, c0, d0 := rowPass(int(pSrc[0]), int(pSrc[4]), int(pSrc[8]), int(pSrc[12]))
+	a1, b1, c1, d1 := rowPass(int(pSrc[1]), int(pSrc[5]), int(pSrc[9]), int(pSrc[13]))
+	a2, b2, c2, d2 := rowPass(int(pSrc[2]), int(pSrc[6]), int(pSrc[10]), int(pSrc[14]))
+	a3, b3, c3, d3 := rowPass(int(pSrc[3]), int(pSrc[7]), int(pSrc[11]), int(pSrc[15]))
+	colOut(pSrc, 0, a0, a1, a2, a3)
+	colOut(pSrc, 1, b0, b1, b2, b3)
+	colOut(pSrc, 2, c0, c1, c2, c3)
+	colOut(pSrc, 3, d0, d1, d2, d3)
+}
+
+// rowPass 一维整数变换蝶形（原行变换体）：输入 4 个系数，返回 4 个中间量。
+// 返回值按原实现 tmp 的 int16 存储截断回绕，保证溢出时位结果一致。
+func rowPass(d0, d1, d2, d3 int) (int, int, int, int) {
+	e0 := d0 + d2
+	e1 := d0 - d2
+	e2 := (d1 >> 1) - d3
+	e3 := d1 + (d3 >> 1)
+	return int(int16(e0 + e3)), int(int16(e1 + e2)), int(int16(e1 - e2)), int(int16(e0 - e3))
+}
+
+// colOut 第二遍蝶形加 (x+32)>>6 归一化：f 为各行第 i 个中间量，写回
+// pSrc[i]、pSrc[i+4]、pSrc[i+8]、pSrc[i+12]（与原列循环完全同位）。
+func colOut(pSrc []int16, i int, f0, f1, f2, f3 int) {
+	g0 := f0 + f2
+	g1 := f0 - f2
+	g2 := (f1 >> 1) - f3
+	g3 := f1 + (f3 >> 1)
+	pSrc[i+0] = int16((g0 + g3 + 32) >> 6)
+	pSrc[i+4] = int16((g1 + g2 + 32) >> 6)
+	pSrc[i+8] = int16((g1 - g2 + 32) >> 6)
+	pSrc[i+12] = int16((g0 - g3 + 32) >> 6)
 }
 
 // isZeroScalar 判断 dat[i0:16] 是否全部落在零系数判定的死区内(对应 C is_zero,行 7036-7047)。
@@ -316,11 +322,17 @@ func quantize(q []quantT, mode int, qdat []uint16, zmask int) int {
 }
 
 // quantizeScalar 对缺少 AVX2 的构建执行原始整数运算。
+// idx2quant 逐位置取 0/2/4，量化/反量化乘子按系数位置在 3 组预读常量间切换，
+// 避免循环内的 qdat 重复切片寻址。
 func quantizeScalar(q []quantT, mode int, qdat []uint16, zmask int) int {
 	i0 := mode & 1
 	n := mode >> 1
 	nzBlockMask := 0
 	roundBase := int(qdat[offsRndInter])
+	// idx2quant 的三种取值对应的量化/反量化乘子（偶数下标，块内逐位置切换）。
+	qm0, qd0 := int(qdat[0]), int(qdat[1])
+	qm2, qd2 := int(qdat[2]), int(qdat[3])
+	qm4, qd4 := int(qdat[4]), int(qdat[5])
 	for qi := 0; qi < n*n; qi++ {
 		nzMask := 0
 		block := &q[qi]
@@ -328,18 +340,26 @@ func quantizeScalar(q []quantT, mode int, qdat []uint16, zmask int) int {
 			clear(block.qv[:])
 		} else {
 			for i := i0; i < 16; i++ {
-				off := int(idx2quant[i])
+				var qm, qd int
+				switch idx2quant[i] {
+				case 2:
+					qm, qd = qm2, qd2
+				case 4:
+					qm, qd = qm4, qd4
+				default:
+					qm, qd = qm0, qd0
+				}
 				value := int(block.dq[i])
 				round := roundBase
 				if value < 0 {
 					round = 0xFFFF - round
 				}
-				v := (value*int(qdat[off]) + round) >> 16
+				v := (value*qm + round) >> 16
 				if v != 0 {
 					nzMask |= 1 << uint(i)
 				}
 				block.qv[i] = int16(v)
-				block.dq[i] = int16(v * int(qdat[off+1]))
+				block.dq[i] = int16(v * qd)
 			}
 		}
 		zmask >>= 1
@@ -424,24 +444,47 @@ func transform_add(out []uint8, outStride int, pred []uint8, q []quantT, side in
 				for j := 0; j < 4; j++ {
 					o := (row*4+j)*outStride + col*4
 					p := (row*4+j)*16 + col*4
-					outRow, predRow := out[o:][:4], pred[p:][:4]
-					outRow[0] = predRow[0]
-					outRow[1] = predRow[1]
-					outRow[2] = predRow[2]
-					outRow[3] = predRow[3]
+					copy(out[o:o+4], pred[p:p+4])
 				}
 			} else {
 				TransformResidual4x4(q[qi].dq[:])
+				// 残差叠加：pred 行距 16、out 行距 outStride 固定，
+				// 提出行切片并按分量展开，消除内层 2×4 循环的
+				// 行基址乘法与逐像素索引重算。
+				pj := row*4*16 + col*4
+				oj := row*4*outStride + col*4
 				for j := 0; j < 4; j++ {
-					for i := 0; i < 4; i++ {
-						v := int(q[qi].dq[j*4+i]) + int(pred[row*4*16+col*4+j*16+i])
-						if v > 255 {
-							v = 255
-						} else if v < 0 {
-							v = 0
-						}
-						out[row*4*outStride+col*4+j*outStride+i] = uint8(v)
+					predRow := pred[pj+j*16 : pj+j*16+4]
+					outRow := out[oj+j*outStride:][:4]
+					dq := &q[qi].dq
+					o0 := int(dq[j*4]) + int(predRow[0])
+					o1 := int(dq[j*4+1]) + int(predRow[1])
+					o2 := int(dq[j*4+2]) + int(predRow[2])
+					o3 := int(dq[j*4+3]) + int(predRow[3])
+					if o0 > 255 {
+						o0 = 255
+					} else if o0 < 0 {
+						o0 = 0
 					}
+					if o1 > 255 {
+						o1 = 255
+					} else if o1 < 0 {
+						o1 = 0
+					}
+					if o2 > 255 {
+						o2 = 255
+					} else if o2 < 0 {
+						o2 = 0
+					}
+					if o3 > 255 {
+						o3 = 255
+					} else if o3 < 0 {
+						o3 = 0
+					}
+					outRow[0] = uint8(o0)
+					outRow[1] = uint8(o1)
+					outRow[2] = uint8(o2)
+					outRow[3] = uint8(o3)
 				}
 			}
 			mask <<= 1
