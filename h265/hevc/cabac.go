@@ -23,6 +23,13 @@ var (
 	// set when the bin is not the most probable symbol. Derived from
 	// rangeTabLPS, mid-range in each of its four buckets.
 	entropyBits [128]uint32
+
+	// binNext 打包 decodeBin 热路径所需的查表结果：bits 0-7 LPS 区间，
+	// bits 8-14 MPS 路径新状态，bits 15-21 LPS 路径新状态；按区间桶与状态索引。
+	binNext [4][128]uint32
+
+	// renormShift 按区间 rng 逐值索引重归一化移位量，替代 bits.Len32 调用。
+	renormShift [512]uint8
 )
 
 func init() {
@@ -67,6 +74,39 @@ func init() {
 
 			transState[127-s] = uint8(2*lps + flipped)
 		}
+	}
+
+	// binNext 把 decodeBin 需要的 LPS 区间与两条转移路径的新状态打包成单个
+	// 表项，热路径上一次查表即可拿到全部结果，省去 transState 二次查表。
+	// 位布局：bits 0-7 LPS 区间；bits 8-14 MPS 路径新状态；bits 15-21 LPS 路径新状态。
+	for g := range 4 {
+		for st := range 64 {
+			mps := st + 1
+			if st >= 62 {
+				mps = st
+			}
+
+			lps := int(transIdxLPS[st])
+
+			for v := range 2 {
+				s := 2*st + v
+
+				flipped := v
+				if st == 0 {
+					flipped = 1 - v
+				}
+
+				binNext[g][s] = uint32(rangeTabLPS[st][g]) |
+					uint32(2*mps+v)<<8 |
+					uint32(2*lps+flipped)<<15
+			}
+		}
+	}
+
+	// renormShift 按区间 rng 逐值索引重归一化移位量（9-bitLen），替代
+	// bits.Len32；解码中 rng' ∈ [2,510]，小值区间移位量不随桶恒定，须逐值。
+	for i := 1; i < 512; i++ {
+		renormShift[i] = uint8(9 - bits.Len32(uint32(i)))
 	}
 }
 
@@ -140,6 +180,7 @@ func (c *cabac) byteAt(i int) uint32 {
 	return 0
 }
 
+// refill 用 18 位窗口补齐 low 的低 15 位并前进两个字节；流尾部由 byteAt 补零。
 func (c *cabac) refill() {
 	c.low += c.byteAt(c.pos)<<9 + c.byteAt(c.pos+1)<<1 - cabacMask
 	c.pos += 2
@@ -154,8 +195,10 @@ func (c *cabac) refillShifted() {
 
 func (c *cabac) decodeBin(ctx int) uint32 {
 	s := c.state[ctx]
-	lps := uint32(lpsRange[c.rng>>6&3][s])
+	next := binNext[c.rng>>6&3][s]
 
+	// 拆包：LPS 区间与两条转移路径的新状态一次查表全部拿到。
+	lps := next & 0xff
 	c.rng -= lps
 
 	mask := uint32(int32(c.rng<<(cabacBits+1)-c.low) >> 31)
@@ -163,10 +206,11 @@ func (c *cabac) decodeBin(ctx int) uint32 {
 	c.low -= c.rng << (cabacBits + 1) & mask
 	c.rng += (lps - c.rng) & mask
 
-	signed := int32(s) ^ int32(mask)
-	c.state[ctx] = transState[128+signed]
+	// mask 全 1 走 LPS 路径（bits 15-21），全 0 走 MPS 路径（bits 8-14）：
+	// mask∈{0,~0} 时 mask&7∈{0,7}，一次变长移位即完成状态选择。
+	c.state[ctx] = uint8(next>>(8+mask&7) & 0x7f)
 
-	shift := normShift(c.rng)
+	shift := renormShift[c.rng]
 	c.rng <<= shift
 	c.low <<= shift
 
@@ -174,7 +218,7 @@ func (c *cabac) decodeBin(ctx int) uint32 {
 		c.refillShifted()
 	}
 
-	return uint32(signed & 1)
+	return uint32(int32(s)^int32(mask)) & 1
 }
 
 func (c *cabac) decodeBypass() uint32 {

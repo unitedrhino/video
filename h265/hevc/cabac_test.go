@@ -518,3 +518,89 @@ func TestContextStateRange(t *testing.T) {
 		}
 	}
 }
+
+// TestBinNextTable 差分校验打包表 binNext 与原始 lpsRange/transState 逐项一致。
+func TestBinNextTable(t *testing.T) {
+	for g := range 4 {
+		for st := range 64 {
+			for v := range 2 {
+				s := 2*st + v
+				got := binNext[g][s]
+
+				if want := uint32(rangeTabLPS[st][g]); got&0xff != want {
+					t.Fatalf("binNext[%d][%d] lps = %d, want %d", g, s, got&0xff, want)
+				}
+
+				mps := st + 1
+				if st >= 62 {
+					mps = st
+				}
+				if want := uint32(2*mps + v); got>>8&0x7f != want {
+					t.Fatalf("binNext[%d][%d] mps state = %d, want %d", g, s, got>>8&0x7f, want)
+				}
+
+				flipped := v
+				if st == 0 {
+					flipped = 1 - v
+				}
+				if want := uint32(2*int(transIdxLPS[st]) + flipped); got>>15&0x7f != want {
+					t.Fatalf("binNext[%d][%d] lps state = %d, want %d", g, s, got>>15&0x7f, want)
+				}
+			}
+		}
+	}
+}
+
+// TestRenormShiftTable 差分校验 renormShift 与 normShift 在全部解码区间一致。
+func TestRenormShiftTable(t *testing.T) {
+	for r := 1; r < 512; r++ {
+		if got, want := renormShift[r], uint8(normShift(uint32(r))); got != want {
+			t.Fatalf("renormShift[%d] = %d, want %d", r, got, want)
+		}
+	}
+}
+
+// TestDecodeBinTruncatedTail 验证截断流的尾部解码：byteAt 越界补零时
+// 状态与输出必须与完整流前缀逐 bin 一致（尾部差分）。
+func TestDecodeBinTruncatedTail(t *testing.T) {
+	r := rand.New(rand.NewPCG(7, 99))
+
+	full := make([]byte, 128)
+	for i := range full {
+		full[i] = byte(r.IntN(256))
+	}
+
+	// 预生成上下文与数量，保证两次运行消费完全相同的输入序列。
+	ctxs := make([]int, 300)
+	for i := range ctxs {
+		ctxs[i] = r.IntN(nContexts)
+	}
+
+	run := func(data []byte) ([]uint32, []uint8) {
+		var c cabac
+		if err := c.init(data, 0); err != nil {
+			t.Fatalf("init: %v", err)
+		}
+		c.initContexts(26, sliceB, false)
+
+		var bins []uint32
+		var states []uint8
+		for _, ctx := range ctxs {
+			bins = append(bins, c.decodeBin(ctx))
+			states = append(states, c.state[ctx])
+		}
+		return bins, states
+	}
+
+	// 截断流等价于尾部补零的完整流。
+	want, wantStates := run(full)
+	padded := append([]byte{}, full...)
+	padded = append(padded, make([]byte, 64)...)
+	got, gotStates := run(padded)
+	if !slices.Equal(got, want) || !slices.Equal(gotStates, wantStates) {
+		t.Fatal("padded stream diverges from truncated zero-fill stream")
+	}
+
+	// 深度截断（只剩 init 的 2 字节）不得 panic，输出全为确定性结果。
+	run(full[:2])
+}
