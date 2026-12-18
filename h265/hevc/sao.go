@@ -508,6 +508,36 @@ func saoBandRow[P pixel](dst, src []P, n, band int, offset *[4]int32, shift int,
 	}
 }
 
+// saoBandPlan 保存一个 Band 参数组的预计算表,同一 CTB 的多行复用,
+// 避免每行重复构造偏移表与标量绝对值。
+type saoBandPlan struct {
+	band   int
+	shift  int
+	mul    uint16
+	offset [4]int32
+	mag    [4]uint16
+	neg    [4]bool
+	table  [32]int16
+}
+
+// makeSaoBandPlan 由 Band 参数构造预计算计划;offset 长度固定 4。
+func makeSaoBandPlan(band int, offset *[4]int32, shift int) saoBandPlan {
+	p := saoBandPlan{band: band, shift: shift, offset: *offset}
+	p.mul = uint16(1) << uint(16-shift)
+	for j := range 4 {
+		p.neg[j] = offset[j] < 0
+		v := uint16(offset[j])
+		if p.neg[j] {
+			v = uint16(-offset[j])
+			p.table[j] = -int16(v)
+		} else {
+			p.table[j] = int16(v)
+		}
+		p.mag[j] = v
+	}
+	return p
+}
+
 // saoBandRowPlan 按预计算计划执行 Band 行偏移;8 位 SIMD 构建复用计划内的
 // 向量常量表,其余情况与 saoBandRow 标量路径逐像素一致。
 func saoBandRowPlan[P pixel](dst, src []P, n int, plan *saoBandPlan, maxV int32) {

@@ -61,7 +61,7 @@ func TestWeightUniCombineMatchesGo(t *testing.T) {
 
 // TestWeightUniCombineExtreme 验证极端权重与偏移下 SIMD 与标量回退一致。
 func TestWeightUniCombineExtreme(t *testing.T) {
-	if !hasAVX512 {
+	if !wideKernels() {
 		t.Skip("无 AVX-512，整块内核走标量回退")
 	}
 

@@ -78,36 +78,6 @@ func saoEdgeRows8[P pixel](dst, src, na, nb []P, maxV int32) ([]uint8, []uint8, 
 	return d, s, a, b, true
 }
 
-// saoBandPlan 保存一个 Band 参数组的预计算表,同一 CTB 的多行复用,
-// 避免每行重复构造偏移表与标量绝对值。
-type saoBandPlan struct {
-	band   int
-	shift  int
-	mul    uint16
-	offset [4]int32
-	mag    [4]uint16
-	neg    [4]bool
-	table  [32]int16
-}
-
-// makeSaoBandPlan 由 Band 参数构造预计算计划;offset 长度固定 4。
-func makeSaoBandPlan(band int, offset *[4]int32, shift int) saoBandPlan {
-	p := saoBandPlan{band: band, shift: shift, offset: *offset}
-	p.mul = uint16(1) << uint(16-shift)
-	for j := range 4 {
-		p.neg[j] = offset[j] < 0
-		v := uint16(offset[j])
-		if p.neg[j] {
-			v = uint16(-offset[j])
-			p.table[j] = -int16(v)
-		} else {
-			p.table[j] = int16(v)
-		}
-		p.mag[j] = v
-	}
-	return p
-}
-
 // saoBandRowSIMD8 处理一行 Band 偏移:n 为样本数(src/dst 为行尾切片,
 // 长度可能大于 n),band 为 bandPosition,offset 为 4 个 band 偏移,
 // shift 为位深-5(1..15),maxV 恒为 255(越界由调用方回标量)。
