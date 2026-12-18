@@ -438,6 +438,14 @@ func saoSample[P pixel](d *ctuDecoder, plane, src []P, stride, x, y, w, h, sw, s
 
 // saoBandRow is the band offset of 8.7.3 over a run of samples.
 func saoBandRow[P pixel](dst, src []P, n, band int, offset *[4]int32, shift int, maxV int32) {
+	if n > 0 && saoUseSIMD8(shift) && maxV == 255 {
+		if d8, ok := any(dst).([]uint8); ok {
+			if s8, ok := any(src).([]uint8); ok {
+				saoBandRowSIMD8(d8, s8, n, band, offset, shift, maxV)
+				return
+			}
+		}
+	}
 	for i, s := range src[:n] {
 		v := int32(s)
 
@@ -450,6 +458,18 @@ func saoBandRow[P pixel](dst, src []P, n, band int, offset *[4]int32, shift int,
 // saoEdgeRow is the edge offset of 8.7.3 over a run of samples, with the two
 // neighbours the class compares against passed as their own rows.
 func saoEdgeRow[P pixel](dst, src, na, nb []P, n int, offset *[4]int32, maxV int32) {
+	if n > 0 && maxV == 255 {
+		if d8, ok := any(dst).([]uint8); ok {
+			if s8, ok := any(src).([]uint8); ok {
+				if n8, ok := any(na).([]uint8); ok {
+					if b8, ok := any(nb).([]uint8); ok {
+						saoEdgeRowSIMD8(d8, s8, n8, b8, n, offset, maxV)
+						return
+					}
+				}
+			}
+		}
+	}
 	for i, s := range src[:n] {
 		v := int32(s)
 
