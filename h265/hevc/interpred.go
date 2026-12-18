@@ -87,10 +87,6 @@ func mcLuma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, picH,
 		x, y = -ox, -oy
 	}
 
-	at := func(px, py int) int32 {
-		return int32(src[py*srcStride+px])
-	}
-
 	// The kernels cover eight-bit samples at widths they can step through
 	// whole; anything else falls to the loops below.
 	asm := mcTapAsm
@@ -103,6 +99,7 @@ func mcLuma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, picH,
 		asm = nil
 	}
 
+	// 行基指针直接索引的标量回退：w 非 8 倍数或非 8 位时执行。
 	switch {
 	case xFrac == 0 && yFrac == 0:
 		if p8 != nil && w%8 == 0 && mcCopyAsm != nil {
@@ -112,8 +109,11 @@ func mcLuma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, picH,
 		}
 
 		for j := range h {
-			for i := range w {
-				dst[j*dstStride+i] = int16(at(x+i, y+j) << shift3)
+			row := src[(y+j)*srcStride+x:]
+			out := dst[j*dstStride : j*dstStride+w]
+
+			for i := range out {
+				out[i] = int16(int32(row[i]) << shift3)
 			}
 		}
 
@@ -126,15 +126,18 @@ func mcLuma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, picH,
 		}
 
 		f := &lumaFilter[xFrac]
+		f0, f1, f2, f3, f4, f5, f6, f7 := f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]
 
 		for j := range h {
-			for i := range w {
-				var v int32
-				for k := range 8 {
-					v += f[k] * at(x+i+k-3, y+j)
-				}
+			row := src[(y+j)*srcStride+x-3:]
+			out := dst[j*dstStride : j*dstStride+w]
 
-				dst[j*dstStride+i] = int16(v >> shift1)
+			for i := range out {
+				p := row[i:]
+				v := f0*int32(p[0]) + f1*int32(p[1]) + f2*int32(p[2]) + f3*int32(p[3]) +
+					f4*int32(p[4]) + f5*int32(p[5]) + f6*int32(p[6]) + f7*int32(p[7])
+
+				out[i] = int16(v >> shift1)
 			}
 		}
 
@@ -147,15 +150,24 @@ func mcLuma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, picH,
 		}
 
 		f := &lumaFilter[yFrac]
+		f0, f1, f2, f3, f4, f5, f6, f7 := f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]
 
 		for j := range h {
-			for i := range w {
-				var v int32
-				for k := range 8 {
-					v += f[k] * at(x+i, y+j+k-3)
-				}
+			out := dst[j*dstStride : j*dstStride+w]
+			r0 := src[(y+j-3)*srcStride+x:]
+			r1 := src[(y+j-2)*srcStride+x:]
+			r2 := src[(y+j-1)*srcStride+x:]
+			r3 := src[(y+j+0)*srcStride+x:]
+			r4 := src[(y+j+1)*srcStride+x:]
+			r5 := src[(y+j+2)*srcStride+x:]
+			r6 := src[(y+j+3)*srcStride+x:]
+			r7 := src[(y+j+4)*srcStride+x:]
 
-				dst[j*dstStride+i] = int16(v >> shift1)
+			for i := range out {
+				v := f0*int32(r0[i]) + f1*int32(r1[i]) + f2*int32(r2[i]) + f3*int32(r3[i]) +
+					f4*int32(r4[i]) + f5*int32(r5[i]) + f6*int32(r6[i]) + f7*int32(r7[i])
+
+				out[i] = int16(v >> shift1)
 			}
 		}
 
@@ -171,28 +183,40 @@ func mcLuma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, picH,
 		}
 
 		fx, fy := &lumaFilter[xFrac], &lumaFilter[yFrac]
+		fx0, fx1, fx2, fx3, fx4, fx5, fx6, fx7 := fx[0], fx[1], fx[2], fx[3], fx[4], fx[5], fx[6], fx[7]
+		fy0, fy1, fy2, fy3, fy4, fy5, fy6, fy7 := fy[0], fy[1], fy[2], fy[3], fy[4], fy[5], fy[6], fy[7]
 
 		tmp := scratch[:(h+7)*w]
 
 		for j := range h + 7 {
-			for i := range w {
-				var v int32
-				for k := range 8 {
-					v += fx[k] * at(x+i+k-3, y+j-3)
-				}
+			row := src[(y+j-3)*srcStride+x-3:]
+			out := tmp[j*w : j*w+w]
 
-				tmp[j*w+i] = v >> shift1
+			for i := range out {
+				p := row[i:]
+				v := fx0*int32(p[0]) + fx1*int32(p[1]) + fx2*int32(p[2]) + fx3*int32(p[3]) +
+					fx4*int32(p[4]) + fx5*int32(p[5]) + fx6*int32(p[6]) + fx7*int32(p[7])
+
+				out[i] = v >> shift1
 			}
 		}
 
 		for j := range h {
-			for i := range w {
-				var v int32
-				for k := range 8 {
-					v += fy[k] * tmp[(j+k)*w+i]
-				}
+			out := dst[j*dstStride : j*dstStride+w]
+			t0 := tmp[(j+0)*w:]
+			t1 := tmp[(j+1)*w:]
+			t2 := tmp[(j+2)*w:]
+			t3 := tmp[(j+3)*w:]
+			t4 := tmp[(j+4)*w:]
+			t5 := tmp[(j+5)*w:]
+			t6 := tmp[(j+6)*w:]
+			t7 := tmp[(j+7)*w:]
 
-				dst[j*dstStride+i] = int16(v >> shift2)
+			for i := range out {
+				v := fy0*int32(t0[i]) + fy1*int32(t1[i]) + fy2*int32(t2[i]) + fy3*int32(t3[i]) +
+					fy4*int32(t4[i]) + fy5*int32(t5[i]) + fy6*int32(t6[i]) + fy7*int32(t7[i])
+
+				out[i] = int16(v >> shift2)
 			}
 		}
 	}
