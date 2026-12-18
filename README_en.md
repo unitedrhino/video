@@ -58,18 +58,22 @@ The table also includes 1080p30 file tests from before the library was extracted
 ```go
 import "github.com/unitedrhino/video/h265/hevc"
 
-// Decode an Annex-B stream.
+// Consume pictures in display order before releasing their planes.
+consume := func(pics []*hevc.Picture) {
+	for _, p := range pics {
+		// Read p.Y, p.Cb and p.Cr here.
+		p.Release()
+	}
+}
 var d hevc.Decoder
 for _, nal := range hevc.SplitAnnexB(data) {
 	pics, err := d.DecodeNAL(nal)
 	if err != nil {
 		return err
 	}
-	for _, p := range pics {
-		// Use p.Y / p.Cb / p.Cr planes.
-		p.Release()
-	}
+	consume(pics)
 }
+consume(d.Flush()) // Drain reordered pictures once at the end of the stream.
 
 // Intra-only HEVC encode (each access unit is a self-contained IDR).
 enc, err := hevc.NewEncoder(hevc.EncoderOptions{Width: 1920, Height: 1080, QP: 26})
@@ -102,14 +106,18 @@ if err := heic.Encode(w, img, heic.EncodeOptions{Quality: 60}); err != nil {
 
 ### H.264 encode and decode
 
+This example uses Baseline/CAVLC so that `h264dec` can decode the output. Set `ConstInputFlag` to `1` for dimensions such as 1080 that are not multiples of 16. Use `CABAC: true` only with a decoder that supports Main profile.
+
 ```go
 import (
+	"fmt"
+
 	"github.com/unitedrhino/video/h264/h264dec"
 	"github.com/unitedrhino/video/h264/h264enc"
 )
 
 enc, err := h264enc.NewEncoder(h264enc.CreateParam{
-	Width: 1920, Height: 1080, GOP: 50, SliceCount: 4, CABAC: true,
+	Width: 1920, Height: 1080, GOP: 50, ConstInputFlag: 1,
 })
 if err != nil {
 	return err
@@ -121,17 +129,23 @@ au, err := enc.EncodeFrame(
 if err != nil {
 	return err
 }
-_ = au // H.264 Annex-B access unit (SPS/PPS inline on keyframes)
 
-// Low-latency continuous decode.
-storage := &h264dec.StorageT{}
-h264dec.H264bsdInit(storage, 1)
-for pos < len(annexB) {
-	status, consumed := h264dec.H264bsdDecodeInternal(storage, annexB[pos:], picID)
-	if status == h264dec.H264BSD_PIC_RDY {
-		yuv := storage.CurrImage[0].Data // YUV420 planes
+// Keep the decoder state across access units from the same stream.
+var storage h264dec.StorageT
+h264dec.H264bsdInit(&storage, 1)
+var picID uint32
+for pos := 0; pos < len(au); {
+	status, consumed := h264dec.H264bsdDecodeInternal(&storage, au[pos:], picID)
+	switch status {
+	case h264dec.H264BSD_PIC_RDY:
+		yuv := storage.CurrImage[0].Data // Read or copy before decoding the next picture.
 		_ = yuv
+		picID++
+	case h264dec.H264BSD_HDRS_RDY, h264dec.H264BSD_RDY:
+	default:
+		return fmt.Errorf("H.264 decode failed at byte %d (status %d)", pos, status)
 	}
+	// A zero count after HDRS_RDY or PIC_RDY means to resubmit the same NAL.
 	pos += int(consumed)
 }
 ```

@@ -60,18 +60,22 @@ import (
 	"github.com/unitedrhino/video/h265/hevc"
 )
 
-// 解码 Annex-B 码流
+// 按显示顺序使用图像，处理完再释放各平面。
+consume := func(pics []*hevc.Picture) {
+	for _, p := range pics {
+		// 在这里读取 p.Y、p.Cb、p.Cr。
+		p.Release()
+	}
+}
 var d hevc.Decoder
 for _, nal := range hevc.SplitAnnexB(data) {
 	pics, err := d.DecodeNAL(nal)
 	if err != nil {
 		return err
 	}
-	for _, p := range pics {
-		// 使用 p 的 Y/Cb/Cr 平面
-		p.Release()
-	}
+	consume(pics)
 }
+consume(d.Flush()) // 仅在码流结束时排出重排序缓冲中的尾帧。
 
 // intra-only HEVC 编码（每个访问单元为独立 IDR）
 enc, err := hevc.NewEncoder(hevc.EncoderOptions{Width: 1920, Height: 1080, QP: 26})
@@ -104,14 +108,18 @@ if err := heic.Encode(w, img, heic.EncodeOptions{Quality: 60}); err != nil {
 
 ### H.264 编码与解码
 
+这个示例使用 Baseline/CAVLC，编码结果可直接交给 `h264dec`。宽高有一项无法被 16 整除时（例如 1080 行），需要设置 `ConstInputFlag: 1`。接收端支持 Main 时可开启 `CABAC: true`。
+
 ```go
 import (
+	"fmt"
+
 	"github.com/unitedrhino/video/h264/h264dec"
 	"github.com/unitedrhino/video/h264/h264enc"
 )
 
 enc, err := h264enc.NewEncoder(h264enc.CreateParam{
-	Width: 1920, Height: 1080, GOP: 50, SliceCount: 4, CABAC: true,
+	Width: 1920, Height: 1080, GOP: 50, ConstInputFlag: 1,
 })
 if err != nil {
 	return err
@@ -123,17 +131,23 @@ au, err := enc.EncodeFrame(
 if err != nil {
 	return err
 }
-_ = au // H.264 Annex-B 访问单元（SPS/PPS 随关键帧内联）
 
-// 连续解码（低延迟）
-storage := &h264dec.StorageT{}
-h264dec.H264bsdInit(storage, 1)
-for pos < len(annexB) {
-	status, consumed := h264dec.H264bsdDecodeInternal(storage, annexB[pos:], picID)
-	if status == h264dec.H264BSD_PIC_RDY {
-		yuv := storage.CurrImage[0].Data // YUV420 平面
+// 同一路流连续解码时，复用 storage 和 picID。
+var storage h264dec.StorageT
+h264dec.H264bsdInit(&storage, 1)
+var picID uint32
+for pos := 0; pos < len(au); {
+	status, consumed := h264dec.H264bsdDecodeInternal(&storage, au[pos:], picID)
+	switch status {
+	case h264dec.H264BSD_PIC_RDY:
+		yuv := storage.CurrImage[0].Data // 在解码下一幅图之前读取或复制。
 		_ = yuv
+		picID++
+	case h264dec.H264BSD_HDRS_RDY, h264dec.H264BSD_RDY:
+	default:
+		return fmt.Errorf("H.264 解码在字节 %d 处失败，状态码 %d", pos, status)
 	}
+	// HDRS_RDY 或 PIC_RDY 返回 0 字节时，需要重新提交当前 NAL。
 	pos += int(consumed)
 }
 ```
