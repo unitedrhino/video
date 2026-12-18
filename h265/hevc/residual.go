@@ -1,5 +1,9 @@
 package hevc
 
+import (
+	"math/bits"
+)
+
 const numSbCoeff = 16
 
 // Table 9-43, the sig_coeff_flag context map for 4x4 blocks.
@@ -294,8 +298,6 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 
 	sbWidth := 1 << sbLog2
 
-	var sig [numSbCoeff]bool
-
 	for i := lastSubBlock; i >= 0; i-- {
 		sb := sbScan[i]
 		xS, yS := int(sb.x), int(sb.y)
@@ -341,12 +343,10 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 			start = lastScanPos - 1
 		}
 
-		for k := range sig {
-			sig[k] = false
-		}
+		var sigBits uint16
 
 		if i == lastSubBlock {
-			sig[lastScanPos] = true
+			sigBits = uint16(1) << uint(lastScanPos)
 		}
 
 		// 9.3.4.2.5 varies with the coefficient only through its place inside
@@ -354,20 +354,21 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 		sigSet := newSigCtxSet(xS, yS, b.log2Size, b.cIdx, scanIdx, prevCsbf, flatCtx)
 
 		for k := start; k >= 0; k-- {
-			if k == 0 && inferSbDcSig && !anyTrue(sig[1:]) {
-				sig[0] = true
+			if k == 0 && inferSbDcSig && sigBits&^1 == 0 {
+				// DC 推断：扫描序 k=0 且已编码位（bits 1..15）全零时，
+				// sig_coeff_flag[0] 不编码、推断为 1。
+				sigBits |= 1
 
 				continue
 			}
 
-			pos := coeffScan[k]
-
-			ctx := sigSet.at(int(pos.x), int(pos.y))
-			sig[k] = c.decodeBin(ctxSignificantCoeffFlag+ctx) != 0
+			if c.decodeBin(ctxSignificantCoeffFlag+sigSet.at(int(coeffScan[k].x), int(coeffScan[k].y))) != 0 {
+				sigBits |= uint16(1) << uint(k)
+			}
 		}
 
-		decodeSubBlockLevels(c, s, p, coef, b, sbScan[i], coeffScan,
-			&sig, i, n, statCoeff, &st)
+		decodeSubBlockLevels(c, s, p, coef, b, sbScan[i], sigBits,
+			i, scanIdx, n, statCoeff, &st)
 	}
 
 	return transformSkip, nil
@@ -392,10 +393,12 @@ type residualState struct {
 }
 
 func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
-	b residualBlock, sb scanPos, coeffScan []scanPos, sig *[numSbCoeff]bool,
-	subBlock, n int, statCoeff *[4]uint8, st *residualState,
+	b residualBlock, sb scanPos, sigBits uint16,
+	subBlock, scanIdx, n int, statCoeff *[4]uint8, st *residualState,
 ) {
 	xS, yS := int(sb.x), int(sb.y)
+
+	coeffScan := scanOrder[2][scanIdx]
 
 	ctxSet := 0
 	if subBlock > 0 && b.cIdx == 0 {
@@ -419,37 +422,29 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 		ctxSet++
 	}
 
+	// 与旧实现一致：即使本子块没有任何显著系数，started 也要置位，后续
+	// 子块的 greater1 上下文仍沿用它。
 	st.started = true
 
-	// The three passes below visit the significant coefficients only, so the
-	// positions are gathered once instead of rescanning all sixteen.
-	var posBuf [numSbCoeff]int8
-
-	npos := 0
-
-	for k := numSbCoeff - 1; k >= 0; k-- {
-		if sig[k] {
-			posBuf[npos] = int8(k)
-			npos++
-		}
-	}
-
-	if npos == 0 {
+	if sigBits == 0 {
 		return
 	}
 
-	pos := posBuf[:npos]
-
-	firstSig, lastSig := int(pos[len(pos)-1]), int(pos[0])
+	// 位图直接给出扫描序首尾：firstSig 是最小扫描位（TrailingZeros），
+	// lastSig 是最大扫描位，替代旧实现逐位收集 posBuf 再取两端。
+	firstSig, lastSig := bits.TrailingZeros16(sigBits), 15-bits.LeadingZeros16(sigBits)
 	lastGreater1 := -1
 
-	var greater1 [numSbCoeff]bool
+	// greater1 的判定按扫描逆序逐个编码；Reverse16 后逐位弹出得到从高
+	// 到低的扫描位：reversed 位 j 对应原位 15-j，故 k = 15-TZ。判定结果
+	// 存入 g1Bits 第 j 位（j 为处理序），读取端按同一顺序弹出。
+	var g1Bits uint16
 
 	numGreater1 := 0
 	greater1Ctx := 1
 
-	for _, p8 := range pos {
-		k := int(p8)
+	for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
+		k := 15 - bits.TrailingZeros16(r)
 
 		if numGreater1 < 8 {
 			ctx := ctxSet*4 + min(3, greater1Ctx)
@@ -457,13 +452,16 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 				ctx += 16
 			}
 
-			greater1[k] = c.decodeBin(ctxCoeffAbsLevelGreater1Flag+ctx) != 0
+			g1 := c.decodeBin(ctxCoeffAbsLevelGreater1Flag+ctx) != 0
+			if g1 {
+				g1Bits |= uint16(1) << uint(numGreater1)
+			}
 			numGreater1++
 
 			st.greater1Ctx = greater1Ctx
-			st.lastGreater1 = greater1[k]
+			st.lastGreater1 = g1
 
-			if greater1[k] {
+			if g1 {
 				greater1Ctx = 0
 
 				if lastGreater1 < 0 {
@@ -488,17 +486,22 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 	signHidden := lastSig-firstSig > 3 && !b.transquantBypass
 
-	var signs [numSbCoeff]bool
+	// 符号同样用位图承载：按扫描逆序推入，最先处理的系数（扫描序最大）
+	// 落在最高位；读取端按 popcount 对齐取位，与旧数组的按 k 索引等价。
+	var signBits uint16
 
-	for _, p8 := range pos {
-		k := int(p8)
+	for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
+		k := 15 - bits.TrailingZeros16(r)
 
-		if p.signDataHidingEnabled && signHidden && k == firstSig {
-			continue
+		sign := uint16(0)
+		if !(p.signDataHidingEnabled && signHidden && k == firstSig) {
+			sign = uint16(c.decodeBypass())
 		}
 
-		signs[k] = c.decodeBypass() != 0
+		signBits = signBits<<1 | sign
 	}
+
+	npos := bits.OnesCount16(sigBits)
 
 	rice := 0
 	if s.persistentRiceAdaptation {
@@ -513,12 +516,12 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 	firstRemaining := true
 
-	for _, p8 := range pos {
-		k := int(p8)
+	for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
+		k := 15 - bits.TrailingZeros16(r)
 
 		base := int32(1)
-		if greater1[k] {
-			base++
+		if numSig < 8 {
+			base += int32(g1Bits >> uint(numSig) & 1)
 		}
 
 		if k == lastGreater1 && greater2 {
@@ -552,7 +555,9 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 		sumAbs += level
 
-		if signs[k] {
+		sign := signBits>>(uint(npos)-1-uint(numSig))&1 != 0
+
+		if sign {
 			level = -level
 		}
 
@@ -566,6 +571,15 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 		numSig++
 	}
+}
+
+// boolToUint 把布尔值展开成 0/1，避免分支。
+func boolToUint(v bool) uint16 {
+	if v {
+		return 1
+	}
+
+	return 0
 }
 
 func riceStatIndex(b residualBlock) int {
