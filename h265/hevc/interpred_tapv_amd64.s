@@ -7,7 +7,7 @@
 // The vertical half of the two-pass 8-tap interpolation, reading the
 // horizontal pass at sixteen bits. The products need 32 bits, so this widens
 // rather than staying in int16 as the first pass does. w is a multiple of
-// eight.
+// four.
 TEXT ·mcTapV16x8AVX2(SB), NOSPLIT, $0-64
 	MOVQ dst+0(FP), DI
 	MOVQ dstStride+8(FP), SI
@@ -53,6 +53,8 @@ rows8:
 	MOVQ R9, R14
 
 cols8:
+	CMPQ R14, $8
+	JLT  quad8
 	MOVQ R13, R15
 
 	VPMOVSXWD (R15), Y1
@@ -104,6 +106,69 @@ cols8:
 	ADDQ $16, R12
 	SUBQ $8, R14
 	JNZ  cols8
+	JMP  rowend8
+
+quad8:
+	TESTQ R14, R14
+	JZ    rowend8
+	MOVQ  R13, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X8, X1, X1
+	VMOVDQU   X1, X0
+	ADDQ      R8, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X9, X1, X1
+	VPADDD    X1, X0, X0
+	ADDQ      R8, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X10, X1, X1
+	VPADDD    X1, X0, X0
+	ADDQ      R8, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X11, X1, X1
+	VPADDD    X1, X0, X0
+	ADDQ      R8, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X12, X1, X1
+	VPADDD    X1, X0, X0
+	ADDQ      R8, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X13, X1, X1
+	VPADDD    X1, X0, X0
+	ADDQ      R8, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X14, X1, X1
+	VPADDD    X1, X0, X0
+	ADDQ      R8, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X15, X1, X1
+	VPADDD    X1, X0, X0
+	
+	VPSRAD    X2, X0, X0
+	VPACKSSDW X0, X0, X0
+	MOVQ      X0, (R12)
+
+	ADDQ $8, R13
+	ADDQ $8, R12
+	SUBQ $4, R14
+
+rowend8:
 
 	ADDQ SI, DI
 	ADDQ R8, DX
@@ -118,7 +183,7 @@ cols8:
 // The vertical half of the two-pass 4-tap interpolation, reading the
 // horizontal pass at sixteen bits. The products need 32 bits, so this widens
 // rather than staying in int16 as the first pass does. w is a multiple of
-// eight.
+// four.
 TEXT ·mcTapV16x4AVX2(SB), NOSPLIT, $0-64
 	MOVQ dst+0(FP), DI
 	MOVQ dstStride+8(FP), SI
@@ -152,6 +217,8 @@ rows4:
 	MOVQ R9, R14
 
 cols4:
+	CMPQ R14, $8
+	JLT  quad4
 	MOVQ R13, R15
 
 	VPMOVSXWD (R15), Y1
@@ -183,6 +250,45 @@ cols4:
 	ADDQ $16, R12
 	SUBQ $8, R14
 	JNZ  cols4
+	JMP  rowend4
+
+quad4:
+	TESTQ R14, R14
+	JZ    rowend4
+	MOVQ  R13, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X8, X1, X1
+	VMOVDQU   X1, X0
+	ADDQ      R8, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X9, X1, X1
+	VPADDD    X1, X0, X0
+	ADDQ      R8, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X10, X1, X1
+	VPADDD    X1, X0, X0
+	ADDQ      R8, R15
+	MOVQ  (R15), AX
+	MOVQ  AX, X1
+	VPMOVSXWD X1, X1
+	VPMULLD   X11, X1, X1
+	VPADDD    X1, X0, X0
+	
+	VPSRAD    X2, X0, X0
+	VPACKSSDW X0, X0, X0
+	MOVQ      X0, (R12)
+
+	ADDQ $8, R13
+	ADDQ $8, R12
+	SUBQ $4, R14
+
+rowend4:
 
 	ADDQ SI, DI
 	ADDQ R8, DX

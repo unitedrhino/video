@@ -87,10 +87,10 @@ func mcLuma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, picH,
 		x, y = -ox, -oy
 	}
 
-	// The kernels cover eight-bit samples at widths they can step through
-	// whole; anything else falls to the loops below.
+	// The kernels cover eight-bit samples at widths of four they can step
+	// through; anything else falls to the loops below.
 	asm := mcTapAsm
-	if bitDepth != 8 || w%8 != 0 {
+	if bitDepth != 8 || w%4 != 0 {
 		asm = nil
 	}
 
@@ -99,10 +99,10 @@ func mcLuma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, picH,
 		asm = nil
 	}
 
-	// 行基指针直接索引的标量回退：w 非 8 倍数或非 8 位时执行。
+	// 行基指针直接索引的标量回退：w 非 4 倍数或非 8 位时执行。
 	switch {
 	case xFrac == 0 && yFrac == 0:
-		if p8 != nil && w%8 == 0 && mcCopyAsm != nil {
+		if p8 != nil && w%4 == 0 && mcCopyAsm != nil {
 			mcCopyAsm(dst, dstStride, p8[y*srcStride+x:], srcStride, w, h, shift3)
 
 			return
@@ -255,13 +255,13 @@ func mcChroma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, pic
 	p8, _ := any(src).([]uint8)
 
 	asm := mcTapAsm
-	if bitDepth != 8 || w%8 != 0 || p8 == nil {
+	if bitDepth != 8 || w%4 != 0 || p8 == nil {
 		asm = nil
 	}
 
 	switch {
 	case xFrac == 0 && yFrac == 0:
-		if p8 != nil && w%8 == 0 && bitDepth == 8 && mcCopyAsm != nil {
+		if p8 != nil && w%4 == 0 && bitDepth == 8 && mcCopyAsm != nil {
 			mcCopyAsm(dst, dstStride, p8[y*srcStride+x:], srcStride, w, h, shift3)
 
 			return

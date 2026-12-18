@@ -5,7 +5,7 @@
 // func mcCopy8AVX2(dst *int16, dstStride int, src *uint8, srcStride, w, h, shift int)
 //
 // The integer-position case of 8.5.3.3.3, which is a widening copy into the
-// 14-bit intermediate. w is a multiple of eight.
+// 14-bit intermediate. w is a multiple of four.
 TEXT ·mcCopy8AVX2(SB), NOSPLIT, $0-56
 	MOVQ dst+0(FP), DI
 	MOVQ dstStride+8(FP), SI
@@ -37,8 +37,8 @@ wide:
 	JMP  wide
 
 narrow:
-	TESTQ R13, R13
-	JZ    next
+	CMPQ R13, $8
+	JLT  quad
 
 	VPMOVZXBW (R12), X0
 	VPSLLW    X2, X0, X0
@@ -48,6 +48,19 @@ narrow:
 	ADDQ $16, R11
 	SUBQ $8, R13
 	JMP  narrow
+
+quad:
+	TESTQ R13, R13
+	JZ    next
+	MOVL  (R12), AX
+	MOVD  AX, X0
+	VPMOVZXBW X0, X0
+	VPSLLW    X2, X0, X0
+	MOVQ      X0, (R11)
+
+	ADDQ $4, R12
+	ADDQ $8, R11
+	SUBQ $4, R13
 
 next:
 	ADDQ SI, DI
@@ -103,8 +116,8 @@ half512:
 	JMP  half512
 
 narrow512:
-	TESTQ R13, R13
-	JZ    next512
+	CMPQ R13, $8
+	JLT  quad512
 
 	VPMOVZXBW (R12), X0
 	VPSLLW    X2, X0, X0
@@ -114,6 +127,19 @@ narrow512:
 	ADDQ $16, R11
 	SUBQ $8, R13
 	JMP  narrow512
+
+quad512:
+	TESTQ R13, R13
+	JZ    next512
+	MOVL  (R12), AX
+	MOVD  AX, X0
+	VPMOVZXBW X0, X0
+	VPSLLW    X2, X0, X0
+	MOVQ      X0, (R11)
+
+	ADDQ $4, R12
+	ADDQ $8, R11
+	SUBQ $4, R13
 
 next512:
 	ADDQ SI, DI

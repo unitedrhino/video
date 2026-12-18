@@ -7,7 +7,7 @@
 // 8-tap interpolation of 8.5.3.3.3 for eight-bit samples, in one direction.
 // tapStride is one for the horizontal pass and the source stride for the
 // vertical one; src already points at the first tap. shift1 is zero at eight
-// bits and every partial sum stays inside int16. w is a multiple of eight.
+// bits and every partial sum stays inside int16. w is a multiple of four.
 TEXT ·mcTap8AVX2(SB), NOSPLIT, $0-64
 	MOVQ dst+0(FP), DI
 	MOVQ dstStride+8(FP), SI
@@ -88,9 +88,8 @@ wide8:
 	JMP  wide8
 
 narrow8:
-	TESTQ R14, R14
-	JZ    next8
-
+	CMPQ R14, $8
+	JLT  quad8
 	MOVQ R13, R15
 
 	VPMOVZXBW (R15), X1
@@ -140,6 +139,71 @@ narrow8:
 	SUBQ $8, R14
 	JMP  narrow8
 
+quad8:
+	TESTQ R14, R14
+	JZ    next8
+	MOVQ  R13, R15
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X8, X1, X1
+	VMOVDQU   X1, X0
+	ADDQ      R8, R15
+
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X9, X1, X1
+	VPADDW    X1, X0, X0
+	ADDQ      R8, R15
+
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X10, X1, X1
+	VPADDW    X1, X0, X0
+	ADDQ      R8, R15
+
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X11, X1, X1
+	VPADDW    X1, X0, X0
+	ADDQ      R8, R15
+
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X12, X1, X1
+	VPADDW    X1, X0, X0
+	ADDQ      R8, R15
+
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X13, X1, X1
+	VPADDW    X1, X0, X0
+	ADDQ      R8, R15
+
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X14, X1, X1
+	VPADDW    X1, X0, X0
+	ADDQ      R8, R15
+
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X15, X1, X1
+	VPADDW    X1, X0, X0
+
+	MOVQ  X0, (R12)
+
+	ADDQ $4, R13
+	ADDQ $8, R12
+	SUBQ $4, R14
+
 next8:
 	ADDQ SI, DI
 	ADDQ CX, DX
@@ -154,7 +218,7 @@ next8:
 // 4-tap interpolation of 8.5.3.3.3 for eight-bit samples, in one direction.
 // tapStride is one for the horizontal pass and the source stride for the
 // vertical one; src already points at the first tap. shift1 is zero at eight
-// bits and every partial sum stays inside int16. w is a multiple of eight.
+// bits and every partial sum stays inside int16. w is a multiple of four.
 TEXT ·mcTap4AVX2(SB), NOSPLIT, $0-64
 	MOVQ dst+0(FP), DI
 	MOVQ dstStride+8(FP), SI
@@ -211,9 +275,8 @@ wide4:
 	JMP  wide4
 
 narrow4:
-	TESTQ R14, R14
-	JZ    next4
-
+	CMPQ R14, $8
+	JLT  quad4
 	MOVQ R13, R15
 
 	VPMOVZXBW (R15), X1
@@ -242,6 +305,43 @@ narrow4:
 	ADDQ $16, R12
 	SUBQ $8, R14
 	JMP  narrow4
+
+quad4:
+	TESTQ R14, R14
+	JZ    next4
+	MOVQ  R13, R15
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X8, X1, X1
+	VMOVDQU   X1, X0
+	ADDQ      R8, R15
+
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X9, X1, X1
+	VPADDW    X1, X0, X0
+	ADDQ      R8, R15
+
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X10, X1, X1
+	VPADDW    X1, X0, X0
+	ADDQ      R8, R15
+
+	MOVL  (R15), AX
+	MOVD  AX, X1
+	VPMOVZXBW X1, X1
+	VPMULLW   X11, X1, X1
+	VPADDW    X1, X0, X0
+
+	MOVQ  X0, (R12)
+
+	ADDQ $4, R13
+	ADDQ $8, R12
+	SUBQ $4, R14
 
 next4:
 	ADDQ SI, DI
