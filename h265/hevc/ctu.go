@@ -200,12 +200,14 @@ func newCTUDecoder(prev *ctuDecoder, s *sps, p *pps, sh *sliceHeader, pic *Pictu
 		minTbWidth: tbW,
 		mvWidth:    mvW,
 
-		minTbAddr:  keep(d.minTbAddr, tbW*tbH),
-		intraMode:  reuse(d.intraMode, tbW*tbH),
-		intraModeC: reuse(d.intraModeC, tbW*tbH),
-		cuDepth:    reuse(d.cuDepth, tbW*tbH),
-		qpY:        reuse(d.qpY, tbW*tbH),
-		skipped:    reuse(d.skipped, tbW*tbH),
+		minTbAddr: keep(d.minTbAddr, tbW*tbH),
+		// 以下逐 CU 全区域覆写的表无需逐帧清零；读取端只会访问本帧已解码
+		// 的邻居或当前 CU 自身已写入的格点，不依赖上一帧残留值。
+		intraMode:  keep(d.intraMode, tbW*tbH),
+		intraModeC: keep(d.intraModeC, tbW*tbH),
+		cuDepth:    keep(d.cuDepth, tbW*tbH),
+		qpY:        keep(d.qpY, tbW*tbH),
+		skipped:    keep(d.skipped, tbW*tbH),
 		noFilter:   reuse(d.noFilter, tbW*tbH),
 
 		// 只清空索引表；零索引不可读取记录，记录内容可在下一帧覆盖。
