@@ -4,24 +4,35 @@
   <a href="README.md">简体中文</a> | <a href="README_en.md">English</a>
 </p>
 
-**纯 Go 的 H.264/H.265 视频编解码与 H.265→H.264 转码库——零 cgo、零外部进程，支持 HEVC/H.264/HEIC、RK3576 MPP 硬件加速与 amd64/arm64/riscv64 SIMD。**
+**纯 Go 视频库，支持 H.265 → H.264 实时转码、H.264 与 H.265 编解码、HEIC 图像处理和 RK3576 硬件加速。**
 
-## video 是什么
+`video` 从联犀物联网平台的 `share` 模块独立出来，可以直接嵌入 Go 服务或边缘网关。支持 `CGO_ENABLED=0` 构建，无需启动 FFmpeg 进程。启用硬件加速时需由系统提供 Rockchip MPP 共享库和设备访问权限。
 
-`video` 汇集联犀物联网平台音视频链路使用的视频编解码与转码能力：纯 Go 的 H.264 编解码、H.265/HEVC 编解码、HEIC 图像编解码、H.265→H.264 流式转码，以及 Rockchip MPP 硬件转码后端。
+[功能说明](#功能说明) · [快速上手](#快速上手) · [RK3576 自动加速](#rk3576-自动硬件加速) · [FFmpeg 性能对照](PERFORMANCE.md) · [能力矩阵](#能力矩阵)
 
-本仓库由联犀 `share` 模块中的 `h264`、`h265` 迁出独立维护，代码保持纯 Go、`CGO_ENABLED=0` 可构建，可直接嵌入边缘网关、媒体服务与任意 Go 服务，无需 Python/FFmpeg 等外部编码进程。联犀物联网平台 `avsvr` 的实时 H.265→H.264 兼容转码与 `imsvr` 的视觉采样链路即使用同一套实现。
+## 功能说明
 
-## 特色
+摄像头输出 H.265，播放端只支持 H.264 时，用 `transcode.New` 做软件转码。希望同一程序在 RK3576 上优先使用硬件时，选 `rkmpp.NewAuto`。如果只需要取画面做分析，直接解码即可。
 
-- 🎞️ **纯 Go H.264 编解码**：编码器支持 Baseline/CAVLC 与可选 Main/CABAC、I/P 帧、固定行 slice 并行及 amd64/arm64 汇编加速；解码器完整移植 h264bsd Baseline/CAVLC I/P 解码。支持 `-tags noasm` 纯标量回退。
-- 🎬 **纯 Go H.265/HEVC**：解码支持 8–16bit、4:2:0/4:2:2/4:4:4/单色、tiles、wavefront、PCM、无损、scaling lists 与 Range Extensions（明确拒绝的不支持工具会报错，不会静默解错）；JCT-VC HEVC v1 一致性套件逐字节对齐。编码器支持 8–12bit intra-only IDR、去块、SAO、wavefront 与 PCM 无损。
-- 🔁 **H.265→H.264 流式转码**：解码后自动归一为 H.264 编码器接受的 YUV420 8bit（高位深下变换、4:2:2/4:4:4 下采样、单色补中性色度、非 16 对齐尺寸裁剪），支持同步/带标签 `FeedTagged`、流水线与跨 Feed 异步编码、完成通知和丢弃取消。
-- 🖼️ **HEIC 编解码**：解码/编码 HEIC/HEIF 图像（含 alpha、grid、缩略图、Exif/XMP），与 `hevc` 共享 HEVC 码流实现。
-- ⚡ **RK3576 自动硬件加速**。用 [`rkmpp.NewAuto`](h265/rkmpp/auto.go) 创建转码器，在 Linux ARM64 上自动识别 RK3576，验证 MPP 的 HEVC 解码与 H.264 编码会话。探测失败或按指定尺寸初始化失败时自动使用纯 Go。
-- 🚀 **SIMD 与多平台**：`h265` 提供 amd64（AVX2/AVX-512）、arm64（NEON）、riscv64（RVV，`GORISCV64=rva23u64`）汇编；`h264enc` 提供 amd64/arm64 汇编优化；全部可用 `-tags noasm` 回退纯 Go。
-- 🔒 **零 cgo、零运行时进程依赖**：产品代码不调用 FFmpeg/外部进程；`rkmpp` 通过纯 Go 动态绑定加载系统 MPP 共享库，仍无需 cgo。
-- 🎵 **音视频联动**：配套纯 Go 音频编解码与流式转码库 [unitedrhino/audio](https://github.com/unitedrhino/audio)（G.711/G.722/G.726/LPCM/Opus/AAC-LC/LATM、重采样与 PTS），与本仓库视频能力共同组成联犀纯 Go 实时音视频底座。
+| 使用场景 | 输入 → 输出 | Go 调用入口 | 使用要点 |
+|---|---|---|---|
+| 兼容 H.264 播放端 | H.265 Annex-B → H.264 Annex-B | [`transcode.New`](h265/transcode) + `Feed` | 可接收含 B 帧的 HEVC，输出 I/P 帧。结束时用 `Flush` 取回尾帧 |
+| 关联每帧的时间戳 | 一幅 HEVC 图像及标签 → 带原标签的 H.264 帧 | [`FeedTagged` / `FeedAU`](h265/transcode/transcode.go) | 一次提交一幅图像。帧重排序后，调用方按 `Tag` 找回时间戳 |
+| 在 RK3576 上加速转码 | H.265 → MPP 硬解、硬编 → H.264 | [`rkmpp.NewAuto`](h265/rkmpp/auto.go) | Linux ARM64。探测或按已知宽高预分配失败时回退纯 Go，运行中错误由调用方处理 |
+| 从 H.264 取画面 | H.264 Annex-B → 8 位 YUV420 | [`h264dec.H264bsdDecodeInternal`](h264/h264dec) | 仅支持 Baseline/CAVLC 的 I/P 帧，无法解码 Main/CABAC |
+| 把原始画面编码为 H.264 | 8 位 YUV420 → H.264 Annex-B | [`h264enc.NewEncoder`](h264/h264enc) + `EncodeFrame` | 默认 Baseline/CAVLC，可选 Main/CABAC。输出 I/P 帧 |
+| 从 H.265 取画面 | HEVC NAL 单元 → 按显示顺序排列的 `hevc.Picture` | [`hevc.Decoder.DecodeNAL`](h265/hevc/decoder.go) | 支持 8–16 位输入。流结束时用 `Flush` 排出重排序缓冲中的画面 |
+| 生成可独立解码的 H.265 帧 | `hevc.Frame` → HEVC NAL 单元 | [`hevc.NewEncoder`](h265/hevc/encoder.go) + `Encode` | 仅做帧内编码，每幅图像都是独立的 IDR 帧 |
+| 转换 H.265 码流格式 | 起始码或长度前缀 → NAL 单元 → Annex-B | [`SplitAnnexB` / `SplitHVCC` / `MarshalAnnexB`](h265/hevc/nal.go) | 无需重编码。长度前缀的字节数由调用方提供 |
+| 读取 HEIC 图片或序列 | HEIC → Go 图像或带帧时长的图像序列 | [`heic.Decode` / `DecodeAll`](h265/heic/heic.go) | `Decode` 只取首帧。可单独读取尺寸、已有缩略图和 Exif/XMP |
+| 保存 HEIC 图片 | `image.Image` → 单张 HEIC | [`heic.Encode`](h265/heic/encode.go) | 支持透明通道、分块、质量设置和写入 Exif/XMP。仅编码静态图片 |
+
+### 联犀中的用法
+
+- **预览摄像头画面**时，`avsvr` 为需要 H.264 的客户端转码。若 MPP 在运行中报错，服务释放旧实例，从下一个带参数集的完整随机访问帧开始软件转码。
+- **从视频通话中抽帧**时，`imsvr` 用 `h264dec` 将兼容的 H.264 帧解成 YUV420，再由服务缩放、生成 JPEG，供视觉分析使用。
+
+表中的 **Annex-B** 是用起始码分隔 NAL 单元的视频裸流。处理 RTSP 或 MP4 输入时，应用需先从 RTP 包或容器中提取视频数据，再交给编解码器。应用负责输出封装和音视频同步，音频编解码、重采样和时间戳处理可搭配 [unitedrhino/audio](https://github.com/unitedrhino/audio)。
 
 ## H.265 → H.264 性能实测与 FFmpeg 对比
 
@@ -40,18 +51,17 @@
 
 [查看完整压测、独立库复测和复现步骤](PERFORMANCE.md) · [查看 RK3576 自动选择示例](#rk3576-自动硬件加速)
 
-## 包结构
-
-| 路径 | 职责 |
-|---|---|
-| `h264/h264enc` | 纯 Go H.264 编码器：Baseline/CAVLC、Main/CABAC、I/P 帧、固定行并行 slice、码控、amd64/arm64 SIMD |
-| `h264/h264dec` | 纯 Go H.264 解码器：Baseline/CAVLC I/P 帧（h264bsd 移植） |
-| `h265/hevc` | 纯 Go HEVC 解码器与 intra-only 编码器、Annex-B/HVCC/参数集工具、SIMD |
-| `h265/heic` | 纯 Go HEIC/HEIF 图像与图像序列解码/编码 |
-| `h265/transcode` | 纯 Go H.265→H.264 流式转码器（归一化、同步/流水线/异步编码、Tag/Meta） |
-| `h265/rkmpp` | `NewAuto` 自动选用 RK3576 MPP 或纯 Go，`Probe` 单独探测，`New` 仅使用硬件 |
-
 ## 快速上手
+
+使用 Go 1.25 或更高版本，在自己的项目里按[包路径](#能力矩阵)安装。纯 Go 转码用 `go get github.com/unitedrhino/video/h265/transcode@v0.2.0`，自动选择硬件用 `go get github.com/unitedrhino/video/h265/rkmpp@v0.2.0`。在代码中导入所需的包后，运行 `go mod tidy`。
+
+想先看转码结果，可以在本仓库根目录运行下面的[短文件示例](examples/transcode/main.go)。它用纯 Go 一次读入自带的 10 帧样本，输出 1280×720 的 H.264 裸流。
+
+```bash
+out=$(mktemp -d)
+CGO_ENABLED=0 go run ./examples/transcode < h265/hevc/testdata/realworld_720p.h265 > "$out/sample.h264"
+echo "$out/sample.h264"
+```
 
 ### H.265 解码与编码
 
@@ -108,7 +118,7 @@ if err := heic.Encode(w, img, heic.EncodeOptions{Quality: 60}); err != nil {
 
 ### H.264 编码与解码
 
-这个示例使用 Baseline/CAVLC，编码结果可直接交给 `h264dec`。宽高有一项无法被 16 整除时（例如 1080 行），需要设置 `ConstInputFlag: 1`。接收端支持 Main 时可开启 `CABAC: true`。
+这个示例使用 Baseline/CAVLC，编码结果可直接交给 `h264dec`。宽和高都必须是偶数。任一尺寸无法被 16 整除时（例如 1080 行），需要设置 `ConstInputFlag: 1`。接收端支持 Main 时可开启 `CABAC: true`。`EncodeFrame` 复用输出缓冲区，需保留码流时请在编码下一帧前复制。
 
 ```go
 import (
@@ -175,7 +185,11 @@ if err := t.Err(); err != nil {
 }
 ```
 
-需要逐帧关联输入时使用 `FeedTagged`/`FeedAU`/`FlushTagged`；开启 `AsyncEncode` 时可通过 `TryReapTagged`/`AsyncCompletion` 非阻塞收割，最长只保留一个在途编码。
+直播时每路流使用一个实例，按顺序提交数据。一个访问单元（AU）通常包含组成一幅图像的多个 NAL 单元。
+
+- 要**逐帧关联时间戳**，用 `FeedTagged` 提交 Annex-B 字节，或用 `FeedAU` 提交已拆分的 NAL 单元。每幅图像使用唯一的 `Tag`。一次 `FeedTagged` 提交多幅图像会共享同一标签。`FeedAU` 还可通过首个切片的 `Opaque` 传入自定义信息，在输出的 `Meta` 中取回。
+- 含 B 帧的码流可能要等到后续输入才有画面。启用**异步编码** `AsyncEncode` 时，最多有一幅图像正在编码。开启 `NotifyCompletion` 后，可在 `AsyncCompletion` 通知到达时调用 `TryReapTagged` 取回结果。
+- **流结束时**，用 `FlushTagged` 取回带标签的尾帧，再检查 `Err`。排空后如需处理新流，请创建新实例。
 
 ### RK3576 自动硬件加速
 
@@ -223,17 +237,21 @@ func convert(aus [][]hevc.NALUnit, emit func([]transcode.TaggedAU) error) error 
 
 ## 能力矩阵
 
-| 能力 | `h264enc` | `h264dec` | `hevc` 编码 | `hevc` 解码 | `heic` | `transcode` | `rkmpp` |
-|---|---|---|---|---|---|---|---|
-| 8bit YUV420 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 高位深 / 4:2:2 / 4:4:4 / 单色 | ➖ | ➖ | 8–12bit ✅ | 8–16bit ✅ | ✅ | 输入归一 | ➖ |
-| I/P 帧 | ✅ | ✅ | IDR（intra） | ✅ | ➖ | 输出 I/P | 输出 I/P |
-| CABAC | ✅（Main，可选） | ❌ | ➖ | ✅（解码） | ➖ | ✅（720p+ 可选） | 硬件 Main |
-| B 帧 / High profile / SVC | ❌ | ❌ | ➖ | 解码支持 B 帧 | ➖ | ❌ | ❌ |
-| 并行 slice / 线程 | ✅（固定行 slice） | ❌ | 行 wavefront | tiles / wavefront | tile 线程 | ✅ | 硬件会话 |
-| SIMD 汇编 | amd64/arm64 | ❌ | amd64/arm64/riscv64 | amd64/arm64/riscv64 | 部分 | 复用编解码 | ➖ |
+导入路径以 `github.com/unitedrhino/video/` 开头。下表列出各包的格式支持和关键参数，硬件实测范围见[已知限制](#已知限制)。
 
-> `hevc` 解码对被明确列为不支持的工具（如 cross-component prediction、RDPCM、CABAC bypass alignment 等）返回错误而不是输出错误画面；完整范围见 `h265/doc.go` 与 `h265/README-upstream.md`。
+| 包路径 | 格式与处理能力 | 关键参数与行为 |
+|---|---|---|
+| [`h264/h264enc`](h264/h264enc) | 8 位 YUV420，Baseline/CAVLC 或 Main/CABAC | 支持码率控制和固定行分片。`SliceCount` 设为 `2` 或 `4` 可并行编码。直播建议设置正数 `GOP`，以便中途加入的客户端等到下一帧 IDR |
+| [`h264/h264dec`](h264/h264dec) | Baseline/CAVLC 的 I/P 帧，输出 8 位 YUV420 | 同一路流复用 `StorageT`。需保留画面时，在解码下一幅图像前复制像素数据 |
+| [`h265/hevc`](h265/hevc) 解码 | 8–16 位，4:2:0、4:2:2、4:4:4 或单色。支持 B 帧、PCM、无损、缩放列表和部分范围扩展 | 支持 tiles 和波前并行。按显示顺序使用图像，读完后调用 `Picture.Release` |
+| [`h265/hevc`](h265/hevc) 编码 | 8–12 位，帧内 IDR，支持去块滤波、SAO、波前并行和 PCM 无损 | 高于 8 位时使用 `Y16`、`Cb16`、`Cr16` 平面。启用 `Lossless` 时忽略 `QP` |
+| [`h265/heic`](h265/heic) | HEVC 编码的 HEIF 图片和序列，支持透明通道、网格分块和色彩信息 | `DecodeConfig` 仅读尺寸和颜色模型，`DecodeThumbnail` 读取内嵌缩略图。静态图片编码支持 8–12 位 |
+| [`h265/transcode`](h265/transcode) | 将高位深、4:2:2、4:4:4 或单色输入转为 8 位 YUV420，再编码为 H.264 | 可选流水线和异步编码。开启 `CABAC` 且画面像素数达到 1280×720 时输出 Main，否则输出 Baseline |
+| [`h265/rkmpp`](h265/rkmpp) | RK3576 MPP 硬解 HEVC、硬编 H.264 Main | `Probe` 检查可用性，`New` 固定硬件，`NewAuto` 自动选择。硬件使用 `GOP` 和固定 `QP` |
+
+**SIMD 加速**覆盖 `h264enc` 的 amd64 和 arm64 路径，以及 `hevc` 的 amd64（AVX2/AVX-512）、arm64（NEON）和 riscv64（RVV，`GORISCV64=rva23u64`）路径。使用 `-tags noasm` 可切换到标量实现。
+
+**HEVC 解码器**通过了 JCT-VC HEVC v1 一致性套件的逐字节比对。遇到不支持的跨分量预测、RDPCM 或 CABAC 旁路对齐等工具时会返回错误。详见[包说明](h265/doc.go)和[上游文档](h265/README-upstream.md)。
 
 ## 验证与构建
 

@@ -4,24 +4,35 @@
   <a href="README.md">简体中文</a> | <a href="README_en.md">English</a>
 </p>
 
-**Pure-Go H.264/H.265 video codecs and H.265→H.264 transcoding — no cgo, no external processes, with HEVC/H.264/HEIC support, RK3576 MPP hardware acceleration, and SIMD for amd64/arm64/riscv64.**
+**A pure-Go video library for real-time H.265 → H.264 transcoding, H.264 and H.265 encoding and decoding, HEIC images, and RK3576 hardware acceleration.**
 
-## What is video
+`video` started in the UnitedRhino IoT platform's `share` module. You can embed it in a Go service or edge gateway, build with `CGO_ENABLED=0`, and run without an FFmpeg process. Hardware acceleration requires the system Rockchip MPP shared library and access to the device nodes.
 
-`video` is the video codec and transcoding library used by the UnitedRhino IoT platform's media pipeline: pure-Go H.264 encoding/decoding, H.265/HEVC encoding/decoding, HEIC image encoding/decoding, streaming H.265→H.264 transcoding, and a Rockchip MPP hardware backend.
+[Feature guide](#feature-guide) · [Quick start](#quick-start) · [RK3576 acceleration](#automatic-rk3576-acceleration) · [FFmpeg benchmarks](PERFORMANCE.md) · [Capability matrix](#capability-matrix)
 
-The code was extracted from UnitedRhino's `share/h264` and `share/h265` packages into a standalone module. It builds with `CGO_ENABLED=0` and can be embedded in edge gateways, media services, or any Go service without Python/FFmpeg encoding processes. The `avsvr` real-time H.265→H.264 compatibility transcoding and `imsvr` visual sampling paths in UnitedRhino IoT use this same implementation.
+## Feature guide
 
-## Features
+If a camera sends H.265 and the player only accepts H.264, use `transcode.New` for software transcoding. Choose `rkmpp.NewAuto` to let the same program prefer hardware on RK3576 devices. If you only need pictures for analysis, use the decoder directly.
 
-- **Pure-Go H.264 codecs**: encoder supports Baseline/CAVLC and optional Main/CABAC, I/P frames, fixed-row parallel slices, and amd64/arm64 assembly acceleration; decoder is a pure-Go port of h264bsd supporting Baseline/CAVLC I/P frames. Use `-tags noasm` for a pure-Go fallback.
-- **Pure-Go H.265/HEVC**: decoder supports 8–16 bit, 4:2:0/4:2:2/4:4:4/monochrome, tiles, wavefronts, PCM, lossless, scaling lists, and range extensions (unsupported tools are rejected rather than decoded incorrectly); byte-exact on the JCT-VC HEVC v1 conformance suite. Encoder supports 8–12 bit intra-only IDR, deblocking, SAO, wavefronts, and PCM lossless.
-- **H.265→H.264 streaming transcoder**: normalizes decoded pictures to YUV420 8-bit (bit-depth reduction, chroma downsampling, monochrome neutral chroma, non-16-aligned crop), with synchronous/tagged `FeedTagged`, intra-feed pipelining, cross-feed async encoding, completion notification, and discard/cancel.
-- **HEIC codec**: decodes/encodes HEIC/HEIF stills (alpha, grids, thumbnails, Exif/XMP) on top of the same HEVC bitstream implementation.
-- **Automatic RK3576 acceleration**. [`rkmpp.NewAuto`](h265/rkmpp/auto.go) detects the RK3576 on Linux ARM64 and opens real HEVC decode and H.264 encode sessions to verify MPP support. If probing or initialization at the requested dimensions fails, it falls back to pure Go.
-- **SIMD and platforms**: `h265` ships amd64 (AVX2/AVX-512), arm64 (NEON), and riscv64 (RVV with `GORISCV64=rva23u64`) assembly; `h264enc` ships amd64/arm64 assembly optimization; everything falls back to pure Go with `-tags noasm`.
-- **No cgo, no runtime process dependency**: product code never invokes FFmpeg or external encoder processes; `rkmpp` uses pure-Go dynamic binding to load the system MPP shared library and still needs no cgo.
-- 🎵 **Audio/video pairing**: pair with [unitedrhino/audio](https://github.com/unitedrhino/audio), the pure-Go audio codec and streaming transcoding library (G.711/G.722/G.726/LPCM/Opus/AAC-LC/LATM, resampling and PTS), to build a complete pure-Go real-time audio/video stack for UnitedRhino.
+| Task | Input → output | Go API | What to expect |
+|---|---|---|---|
+| Support H.264 players | H.265 Annex-B → H.264 Annex-B | [`transcode.New`](h265/transcode) + `Feed` | Accepts HEVC with B frames and emits I/P frames. Call `Flush` at end of stream |
+| Track frame timestamps | One HEVC picture and tag → H.264 frame with the original tag | [`FeedTagged` / `FeedAU`](h265/transcode/transcode.go) | Submit one picture per call. Use `Tag` to look up its timestamp after reordering |
+| Accelerate transcoding on RK3576 | H.265 → MPP decode and encode → H.264 | [`rkmpp.NewAuto`](h265/rkmpp/auto.go) | Linux ARM64. Falls back to pure Go if probing or preallocation at known dimensions fails. Callers handle runtime errors |
+| Extract H.264 pictures | H.264 Annex-B → 8-bit YUV420 | [`h264dec.H264bsdDecodeInternal`](h264/h264dec) | Baseline/CAVLC I/P frames only. Main/CABAC inputs are unsupported |
+| Encode raw pictures as H.264 | 8-bit YUV420 → H.264 Annex-B | [`h264enc.NewEncoder`](h264/h264enc) + `EncodeFrame` | Baseline/CAVLC by default, optional Main/CABAC. Outputs I/P frames |
+| Extract H.265 pictures | HEVC NAL units → `hevc.Picture` values in display order | [`hevc.Decoder.DecodeNAL`](h265/hevc/decoder.go) | Accepts 8–16-bit input. Call `Flush` at end of stream to drain reordered pictures |
+| Encode independent H.265 pictures | `hevc.Frame` → HEVC NAL units | [`hevc.NewEncoder`](h265/hevc/encoder.go) + `Encode` | Intra-only. Every picture is a self-contained IDR frame |
+| Convert H.265 framing | Start codes or length prefixes → NAL units → Annex-B | [`SplitAnnexB` / `SplitHVCC` / `MarshalAnnexB`](h265/hevc/nal.go) | No re-encoding. Supply the length prefix size in bytes |
+| Read HEIC images or sequences | HEIC → Go image or sequence with frame durations | [`heic.Decode` / `DecodeAll`](h265/heic/heic.go) | `Decode` returns the first frame. Read dimensions, embedded thumbnails, or Exif/XMP separately |
+| Save a HEIC image | `image.Image` → one HEIC still | [`heic.Encode`](h265/heic/encode.go) | Supports alpha, grids, quality settings, and Exif/XMP. Writes still images only |
+
+### How UnitedRhino uses video
+
+- For **camera previews**, `avsvr` transcodes for clients that need H.264. If MPP fails at runtime, the service releases the old instance and restarts software transcoding at the next complete random access point with parameter sets.
+- For **video call snapshots**, `imsvr` uses `h264dec` to decode compatible H.264 frames to YUV420. The service then resizes the pictures and encodes JPEGs for visual analysis.
+
+**Annex-B** denotes a video elementary stream with start codes between NAL units. For RTSP or MP4 input, the application first extracts video data from RTP packets or the container. It also handles output muxing and audio/video sync. Pair this library with [unitedrhino/audio](https://github.com/unitedrhino/audio) for audio codecs, resampling, and audio timestamps.
 
 ## H.265 → H.264 benchmarks vs FFmpeg
 
@@ -40,18 +51,17 @@ The table also includes 1080p30 file tests from before the library was extracted
 
 [Results, standalone measurements and reproduction steps](PERFORMANCE.md) · [Automatic RK3576 acceleration](#automatic-rk3576-acceleration)
 
-## Packages
-
-| Path | Responsibility |
-|---|---|
-| `h264/h264enc` | Pure-Go H.264 encoder: Baseline/CAVLC, Main/CABAC, I/P frames, fixed-row parallel slices, rate control, amd64/arm64 SIMD |
-| `h264/h264dec` | Pure-Go H.264 decoder: Baseline/CAVLC I/P frames (h264bsd port) |
-| `h265/hevc` | Pure-Go HEVC decoder and intra-only encoder, Annex-B/HVCC/parameter-set helpers, SIMD |
-| `h265/heic` | Pure-Go HEIC/HEIF image and image-sequence decoder/encoder |
-| `h265/transcode` | Pure-Go H.265→H.264 streaming transcoder (normalization, sync/pipelined/async encoding, Tag/Meta) |
-| `h265/rkmpp` | `NewAuto` selects RK3576 MPP or pure Go, `Probe` checks availability, `New` requests hardware only |
-
 ## Quick start
+
+With Go 1.25 or later, install the [package you need](#capability-matrix) in your own project. Run `go get github.com/unitedrhino/video/h265/transcode@v0.2.0` for pure-Go transcoding or `go get github.com/unitedrhino/video/h265/rkmpp@v0.2.0` for automatic hardware selection. Import the packages in your code, then run `go mod tidy`.
+
+To try transcoding, run this [short file example](examples/transcode/main.go) from the repository root. It reads the bundled 10-frame clip into memory and writes a 1280×720 H.264 elementary stream using pure Go.
+
+```bash
+out=$(mktemp -d)
+CGO_ENABLED=0 go run ./examples/transcode < h265/hevc/testdata/realworld_720p.h265 > "$out/sample.h264"
+echo "$out/sample.h264"
+```
 
 ### HEVC decode and encode
 
@@ -106,7 +116,7 @@ if err := heic.Encode(w, img, heic.EncodeOptions{Quality: 60}); err != nil {
 
 ### H.264 encode and decode
 
-This example uses Baseline/CAVLC so that `h264dec` can decode the output. Set `ConstInputFlag` to `1` for dimensions such as 1080 that are not multiples of 16. Use `CABAC: true` only with a decoder that supports Main profile.
+This example uses Baseline/CAVLC so that `h264dec` can decode the output. Both dimensions must be even. If either is not a multiple of 16, as with 1080 lines, set `ConstInputFlag` to `1`. Use `CABAC: true` only with a decoder that supports Main profile. `EncodeFrame` reuses its output buffer, so copy any bytes you need to keep before encoding the next frame.
 
 ```go
 import (
@@ -173,7 +183,11 @@ if err := t.Err(); err != nil {
 }
 ```
 
-Use `FeedTagged`/`FeedAU`/`FlushTagged` for per-picture metadata. With `AsyncEncode`, at most one encode stays in flight and can be harvested non-blockingly through `TryReapTagged`/`AsyncCompletion`.
+For live video, use one instance per stream and submit data serially. An access unit (AU) typically groups the NAL units that make up one picture.
+
+- To **track timestamps**, use `FeedTagged` for Annex-B bytes or `FeedAU` for parsed NAL units. Give each picture a unique `Tag`. Multiple pictures in one `FeedTagged` call share the same tag. With `FeedAU`, you can also set `Opaque` on the first slice and retrieve it in the output's `Meta` field.
+- Streams with B frames may need more input before a picture is ready. For **asynchronous encoding**, `AsyncEncode` keeps at most one encode in flight. Enable `NotifyCompletion` to receive `AsyncCompletion` notifications, then call `TryReapTagged` to retrieve available results.
+- **At end of stream**, call `FlushTagged` to drain the remaining tagged frames, then check `Err`. Create a new instance for the next stream.
 
 ### Automatic RK3576 acceleration
 
@@ -221,17 +235,21 @@ func convert(aus [][]hevc.NALUnit, emit func([]transcode.TaggedAU) error) error 
 
 ## Capability matrix
 
-| Capability | `h264enc` | `h264dec` | `hevc` encode | `hevc` decode | `heic` | `transcode` | `rkmpp` |
-|---|---|---|---|---|---|---|---|
-| 8-bit YUV420 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| High bit depth / 4:2:2 / 4:4:4 / mono | ➖ | ➖ | 8–12 bit ✅ | 8–16 bit ✅ | ✅ | normalized input | ➖ |
-| I/P frames | ✅ | ✅ | IDR (intra) | ✅ | ➖ | I/P output | I/P output |
-| CABAC | ✅ (Main, optional) | ❌ | ➖ | ✅ (decode) | ➖ | ✅ (720p+ optional) | hardware Main |
-| B frames / High profile / SVC | ❌ | ❌ | ➖ | B-frame decode | ➖ | ❌ | ❌ |
-| Parallel slices / threads | ✅ (fixed-row slices) | ❌ | row wavefront | tiles / wavefront | tile threads | ✅ | hardware session |
-| SIMD assembly | amd64/arm64 | ❌ | amd64/arm64/riscv64 | amd64/arm64/riscv64 | partial | reuses codecs | ➖ |
+Prefix each path with `github.com/unitedrhino/video/` when importing a package. See [known limitations](#known-limitations) for the tested hardware configurations.
 
-> The `hevc` decoder rejects tools it does not support (for example cross-component prediction, RDPCM, and CABAC bypass alignment) instead of producing wrong output. See `h265/doc.go` and `h265/README-upstream.md` for the full scope.
+| Package path | Supported formats and operations | Settings and behavior |
+|---|---|---|
+| [`h264/h264enc`](h264/h264enc) | 8-bit YUV420, Baseline/CAVLC or Main/CABAC | Supports rate control and fixed-row slices. Set `SliceCount` to `2` or `4` for parallel encoding. A positive `GOP` gives viewers joining a live stream periodic IDR frames |
+| [`h264/h264dec`](h264/h264dec) | Baseline/CAVLC I/P frames to 8-bit YUV420 | Reuse `StorageT` for one stream. To retain a picture, copy its pixels before decoding the next one |
+| [`h265/hevc`](h265/hevc) decode | 8–16 bits, 4:2:0, 4:2:2, 4:4:4, or monochrome. Supports B frames, PCM, lossless coding, scaling lists, and selected range extensions | Supports tiles and wavefront parallelism. Consume pictures in display order, then call `Picture.Release` |
+| [`h265/hevc`](h265/hevc) encode | 8–12 bits, intra-only IDR, deblocking, SAO, wavefront parallelism, and lossless PCM | Supply `Y16`, `Cb16`, and `Cr16` planes above 8 bits. `Lossless` ignores `QP` |
+| [`h265/heic`](h265/heic) | HEVC-coded HEIF images and sequences, alpha, grid tiles, and color information | `DecodeConfig` reads dimensions and color model only. `DecodeThumbnail` reads an embedded thumbnail. Still image encoding supports 8–12 bits |
+| [`h265/transcode`](h265/transcode) | Converts high-bit-depth, 4:2:2, 4:4:4, or monochrome input to 8-bit YUV420 before H.264 encoding | Supports pipelining and asynchronous encoding. Outputs Main when `CABAC` is enabled and the pixel count is at least 1280×720. Otherwise it outputs Baseline |
+| [`h265/rkmpp`](h265/rkmpp) | RK3576 MPP hardware HEVC decoding and H.264 Main encoding | `Probe` checks availability, `New` requests hardware only, and `NewAuto` selects a backend. Hardware uses `GOP` and a fixed `QP` |
+
+**SIMD acceleration** is available in `h264enc` on amd64 and arm64, and in `hevc` on amd64 (AVX2/AVX-512), arm64 (NEON), and riscv64 (RVV with `GORISCV64=rva23u64`). Build with `-tags noasm` for scalar implementations.
+
+The **HEVC decoder** matches the JCT-VC HEVC v1 conformance suite byte for byte. It returns errors for unsupported tools such as cross-component prediction, RDPCM, and CABAC bypass alignment. See the [package notes](h265/doc.go) and [upstream documentation](h265/README-upstream.md).
 
 ## Verification and build
 
