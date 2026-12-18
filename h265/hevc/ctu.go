@@ -1,6 +1,9 @@
 package hevc
 
-import "slices"
+import (
+	"slices"
+	"unsafe"
+)
 
 const (
 	partMode2Nx2N = iota
@@ -533,12 +536,49 @@ func (d *ctuDecoder) parseCuChromaQPOffset() {
 // covers, which is the granularity every per-block array uses.
 func fill[T any](d *ctuDecoder, dst []T, x, y, size int, v T) {
 	nw, nh := d.blocksIn(x, y, size, size, d.minTbLog2)
+	shift, width := d.minTbLog2, d.minTbWidth
+	baseX := x >> shift
+	y0 := y >> shift
 
+	// 一字节类型（depth/qp/intra/noFilter/skipped）用重复字整行填充，
+	// 避免元数据数组逐样本循环；其他类型保留通用路径。
+	var b byte
+	switch vv := any(v).(type) {
+	case uint8:
+		b = vv
+	case int8:
+		b = byte(vv)
+	case bool:
+		if vv {
+			b = 1
+		}
+	default:
+		for j := range nh {
+			row := dst[(y0+j)*width+baseX:][:nw]
+			for i := range row {
+				row[i] = v
+			}
+		}
+		return
+	}
+	ptr := unsafe.Pointer(unsafe.SliceData(dst))
+	word := uint64(b) * 0x0101010101010101
 	for j := range nh {
-		row := dst[(y>>d.minTbLog2+j)*d.minTbWidth+x>>d.minTbLog2:][:nw]
-
-		for i := range row {
-			row[i] = v
+		p := unsafe.Add(ptr, (y0+j)*width+baseX)
+		n := 0
+		for ; n+8 <= nw; n += 8 {
+			*(*uint64)(unsafe.Add(p, n)) = word
+		}
+		if n+4 <= nw {
+			*(*uint32)(unsafe.Add(p, n)) = uint32(word)
+			n += 4
+		}
+		if n+2 <= nw {
+			*(*uint16)(unsafe.Add(p, n)) = uint16(word)
+			n += 2
+		}
+		if n < nw {
+			*(*uint8)(unsafe.Add(p, n)) = b
 		}
 	}
 }
