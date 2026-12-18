@@ -1,6 +1,8 @@
 // 文件说明：按 HEVC 规范执行亮度和色度去块滤波，并将行任务异常交回同步调用方。
 package hevc
 
+import "unsafe"
+
 // Table 8-12.
 var betaTable = [52]uint8{
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -321,7 +323,7 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 			if deep {
 				plan[k>>2] = deblockLumaPlan(luma16, base+k*line, line, step, beta, tc)
 			} else {
-				plan[k>>2] = deblockLumaPlan(luma8, base+k*line, line, step, beta, tc)
+				plan[k>>2] = deblockLumaPlan8(luma8, base+k*line, line, step, beta, tc)
 			}
 		}
 
@@ -445,6 +447,41 @@ const (
 	lumaStrong
 	lumaNormal
 )
+
+// deblockLumaPlan8 是 8 位平面专用的 8.7.2.5.3 判定：以基址指针消除逐样本
+// 切片边界检查（调用方已保证索引落在平面内），数值与泛型路径一致。
+func deblockLumaPlan8(plane []uint8, base, line, step int, beta, tc int32) lumaPlan {
+	ptr := unsafe.Add(unsafe.Pointer(unsafe.SliceData(plane)), base)
+	load := func(off int) int32 { return int32(*(*uint8)(unsafe.Add(ptr, off))) }
+	p00, q00 := load(-step), load(0)
+	b3 := 3 * line
+	p30, q30 := load(b3-step), load(b3)
+	dp0 := absI32(load(-3*step) - 2*load(-2*step) + p00)
+	dq0 := absI32(load(2*step) - 2*load(step) + q00)
+	dp3 := absI32(load(b3-3*step) - 2*load(b3-2*step) + p30)
+	dq3 := absI32(load(b3+2*step) - 2*load(b3+step) + q30)
+	dp, dq := dp0+dp3, dq0+dq3
+	if dp+dq >= beta {
+		return lumaPlan{}
+	}
+	if 2*(dp0+dq0) < beta>>2 &&
+		absI32(load(-4*step)-p00)+absI32(q00-load(3*step)) < beta>>3 &&
+		absI32(p00-q00) < (5*tc+1)>>1 &&
+		2*(dp3+dq3) < beta>>2 &&
+		absI32(load(b3-4*step)-p30)+absI32(q30-load(b3+3*step)) < beta>>3 &&
+		absI32(p30-q30) < (5*tc+1)>>1 {
+		return lumaPlan{tc: tc, mode: lumaStrong}
+	}
+
+	pl := lumaPlan{tc: tc, mode: lumaNormal}
+	if dp < (beta+beta>>1)>>3 {
+		pl.nDp = 1
+	}
+	if dq < (beta+beta>>1)>>3 {
+		pl.nDq = 1
+	}
+	return pl
+}
 
 // deblockLumaPlan is 8.7.2.5.3 over the outer two lines of a group.
 func deblockLumaPlan[P pixel](plane []P, base, line, step int, beta, tc int32) lumaPlan {
