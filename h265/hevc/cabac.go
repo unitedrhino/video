@@ -3,6 +3,7 @@ package hevc
 import (
 	"math"
 	"math/bits"
+	"unsafe"
 )
 
 const nContexts = 179
@@ -26,7 +27,7 @@ var (
 
 	// binNext 打包 decodeBin 热路径所需的查表结果：bits 0-7 LPS 区间，
 	// bits 8-14 MPS 路径新状态，bits 15-21 LPS 路径新状态；按区间桶与状态索引。
-	binNext [4][128]uint32
+	binNext [4][256]uint32
 
 	// renormShift 按区间 rng 逐值索引重归一化移位量，替代 bits.Len32 调用。
 	renormShift [512]uint8
@@ -138,7 +139,7 @@ func (c *cabac) init(data []byte, off int) error {
 func (c *cabac) initContexts(qp int32, t sliceType, cabacInit bool) {
 	row := &initValues[initType(t, cabacInit)]
 
-	for i := range c.state {
+	for i := 0; i < nContexts; i++ {
 		c.state[i] = initState(row[i], qp)
 	}
 }
@@ -194,7 +195,9 @@ func (c *cabac) refillShifted() {
 }
 
 func (c *cabac) decodeBin(ctx int) uint32 {
-	s := c.state[ctx]
+	// 调用方上下文恒位于 [0,nContexts-1]；按字节地址访问消除每 bin 两次边界检查。
+	sp := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctx))
+	s := *sp
 	next := binNext[c.rng>>6&3][s]
 
 	// 拆包：LPS 区间与两条转移路径的新状态一次查表全部拿到。
@@ -208,9 +211,9 @@ func (c *cabac) decodeBin(ctx int) uint32 {
 
 	// mask 全 1 走 LPS 路径（bits 15-21），全 0 走 MPS 路径（bits 8-14）：
 	// mask∈{0,~0} 时 mask&7∈{0,7}，一次变长移位即完成状态选择。
-	c.state[ctx] = uint8(next>>(8+mask&7) & 0x7f)
+	*sp = uint8(next >> (8 + mask&7) & 0x7f)
 
-	shift := renormShift[c.rng]
+	shift := renormShift[c.rng&511]
 	c.rng <<= shift
 	c.low <<= shift
 
