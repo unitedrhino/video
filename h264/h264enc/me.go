@@ -487,6 +487,90 @@ func mvClustersUpdate(enc *encoderT, mv Point) {
 	}
 }
 
+// interMvMedian16x16 内联等价计算 meMvMedianpredictorGet(enc, (0,0),(16,16)),
+// 与 mectx.go 原函数逐行等价;仅 x==0,y==0,w==4,h==4 的固定特化。
+func interMvMedian16x16(enc *encoderT) Point {
+	mvtop := enc.mvPred[8+enc.mb.x*4:]
+	flag := enc.mb.avail
+
+	a := enc.mvPred[0]
+	b := mvtop[0]
+	var c Point
+	if 4 < len(mvtop) {
+		c = mvtop[4]
+	}
+	d := enc.mvPred[4]
+
+	// x==0 分支:a 依赖 availL,d 依赖 availTL(两者相互独立)
+	if flag&availL == 0 {
+		a = mvNA()
+	}
+	if flag&availTL == 0 {
+		d = mvNA()
+	}
+	// y==0 分支:x+w==4 使 c 的 x+w<4 子分支不触发;x==0 使 d 的
+	// 二次 NA 条件与上面 availTL 条件重合
+	if flag&availT == 0 {
+		b = mvNA()
+	}
+	if flag&availTR == 0 {
+		c = mvNA()
+	}
+	// x+w==4 && (flag&availTR == 0 || y != 0):y 恒为 0,仅在 TR 不可用时 c=d
+	if flag&availTR == 0 {
+		c = d
+	}
+
+	mvPredType := mvpredMedian
+	if pointAvail(a) && !pointAvail(b) && !pointAvail(c) {
+		mvPredType = mvpredL
+	} else if !pointAvail(a) && pointAvail(b) && !pointAvail(c) {
+		mvPredType = mvpredU
+	} else if !pointAvail(a) && !pointAvail(b) && pointAvail(c) {
+		mvPredType = mvpredUR
+	}
+	// w==4,h==4 不属于 16x8/8x16 方向预测特化分支
+
+	ret := point(0, 0)
+	switch mvPredType {
+	case mvpredL:
+		if pointAvail(a) {
+			ret = a
+		}
+	case mvpredU:
+		if pointAvail(b) {
+			ret = b
+		}
+	case mvpredUR:
+		if pointAvail(c) {
+			ret = c
+		}
+	default:
+		if !(pointAvail(b) || pointAvail(c)) {
+			if pointAvail(a) {
+				ret = a
+			}
+		} else {
+			if !pointAvail(a) {
+				a = ret
+			}
+			if !pointAvail(b) {
+				b = ret
+			}
+			if !pointAvail(c) {
+				c = ret
+			}
+			ret = pointMedianOf3(a, b, c)
+		}
+	}
+	return ret
+}
+
+// flagL/flagT/flagTR 返回 enc.mb.avail 的单邻块可用位,供热路径内联判定。
+func flagL(enc *encoderT) int  { return enc.mb.avail & availL }
+func flagT(enc *encoderT) int  { return enc.mb.avail & availT }
+func flagTR(enc *encoderT) int { return enc.mb.avail & availTR }
+
 // interChooseMode 帧间宏块模式决策主流程:skip 判定、MV 候选收集与评估、
 // 各划分模式的菱形搜索、以及按代价回退 skip。
 // 对应 C inter_choose_mode(行 10080-10321)。
@@ -513,13 +597,24 @@ func interChooseMode(enc *encoderT, inp []uint8, inpStride int, cropped bool) (s
 	preferedModes := [4]int{1, 0, 0, 0}
 	var mvSkip, mvSkipA Point
 	var mvCand [maxMvCand]Point
-	mvPred16x16 := meMvMedianpredictorGetSkip(enc)
+	// skip 判定用的 16x16 中值预测器:meMvMedianpredictorGetSkip 内部即
+	// meMvMedianpredictorGet(0,0,16,16),此处展开为内联等价实现(分支序、
+	// NA 替换与方向预测覆盖逻辑逐行对齐原函数),并直接产出 z-scan 循环
+	// 里 mbType=0 首个 part 的同一预测器,消除该调用 1 次/宏块的重算。
+	pred16x16 := interMvMedian16x16(enc)
+	mvPred16x16 := pred16x16
+	enc.mb.mvSkipPred = point(0, 0)
+	if flagL(enc)|flagT(enc) == availL|availT {
+		mvtop := enc.mvPred[8+enc.mb.x*4:]
+		if !mvIsZero(enc.mvPred[0]) && !mvIsZero(mvtop[0]) {
+			enc.mb.mvSkipPred = mvPred16x16
+		}
+	}
 	mvBest := mvNA() // C: point(MV_NA, 0),无效 MV 标记(无命中候选时保持)
 
 	var sad int
 	sadSkip := 0x7FFFFFFF
 	sadBest := 0x7FFFFFFF
-	var off int
 	j := 0
 	ncand := 0
 	var candSad4 [maxMvCand][4]int
@@ -616,6 +711,11 @@ func interChooseMode(enc *encoderT, inp []uint8, inpStride int, cropped bool) (s
 	if !cropped {
 		copy16x16(enc.scratch.mbPixInp[:], 16, inp, inpStride)
 	}
+	// meMvMedianpredictorGetCand 的输出只是 enc.mvPred 邻块的只读快照;
+	// 从入口到下方候选评估循环之间没有任何 mvPred/avail 写入,故各邻块
+	// 可用性与取值在循环内恒定,GetCand 本身只做 3 次条件拷贝,直接复用
+	// 其调用即可(此处不再重复读取)。
+
 	mvCand[ncand] = mvPred16x16
 	ncand++
 	ncand += meMvMedianpredictorGetCand(enc, mvCand[ncand:])
@@ -637,12 +737,16 @@ func interChooseMode(enc *encoderT, inp []uint8, inpStride int, cropped bool) (s
 	ncand = meMvRefineCand(mvCand[:], ncand)
 
 	for ; j < ncand; j++ {
-		mv := mbAbsMv(enc, mvCand[j])
-		if mvInRect(mv, &enc.frame.mvLimit) {
+		mvX := int(mvCand[j].X) + enc.mb.x*64
+		mvY := int(mvCand[j].Y) + enc.mb.y*64
+		// 与 mvInRect(mbAbsMv(...), mvLimit) 逐分支等价的内联判定,
+		// 避免 per-候选 的 mbAbsMv+mvInRect 调用对。
+		if mvY >= int(enc.frame.mvLimit.TL.Y) && mvY <= int(enc.frame.mvLimit.BR.Y) &&
+			mvX >= int(enc.frame.mvLimit.TL.X) && mvX <= int(enc.frame.mvLimit.BR.X) {
 			mvCandCost := meMvCandCost(mvCand[j], mvPred16x16, enc.rc.qp)
 
 			sad4 := &candSad4[j]
-			off = ((int(mv.Y)+0)>>2)*refStride + ((int(mv.X) + 0) >> 2)
+			off := (mvY>>2)*refStride + (mvX >> 2)
 			if enc.runParam.EncodeSpeed < 1 { // 启用 8x16/16x8/8x8 划分
 				sad = sadMbUnlaign8x8(refYuv[refOrigin+off:], refStride, enc.scratch.mbPixInp[:], sad4)
 				mbInterPartition(sad4[:], preferedModes[:])
@@ -707,7 +811,7 @@ func interChooseMode(enc *encoderT, inp []uint8, inpStride int, cropped bool) (s
 				if mbType != 0 {
 					mvabs = mvRoundQpel(mbAbsMv(enc, mvPred))
 					meMvSetRange(&mvabs, &rng, &enc.frame.mvLimit, enc.mb.y*16*4+int(part.Y)*4)
-					off = ((int(mvabs.Y)>>2)+int(part.Y))*refStride + ((int(mvabs.X) >> 2) + int(part.X))
+					off := ((int(mvabs.Y)>>2)+int(part.Y))*refStride + ((int(mvabs.X) >> 2) + int(part.X))
 					sadBest = sadMbUnlaignWh(refYuv[refOrigin+off:], refStride, enc.scratch.mbPixInp[int(part.Y)*16+int(part.X):], wh) +
 						meMvCost(mvabs, mbAbsMv(enc, mvPred), enc.rc.qp)
 				}
