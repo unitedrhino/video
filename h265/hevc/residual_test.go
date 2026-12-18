@@ -608,3 +608,47 @@ func TestEncodeResidualSignDataHidingRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// TestLastScanTableMatchesSBScan 差分校验 lastScanTable 与旧线性回退定位
+// 在全部块尺寸、扫描方向与栅格位置上一致。
+func TestLastScanTableMatchesSBScan(t *testing.T) {
+	for log2Size := 2; log2Size <= 5; log2Size++ {
+		n := 1 << log2Size
+		sbScan := scanOrder[log2Size-2]
+
+		for scanIdx := range nScanOrders {
+			coeffScan := scanOrder[2][scanIdx]
+
+			for lastY := range n {
+				for lastX := range n {
+					// 旧实现：沿扫描逆序找 (lastX, lastY)。
+					lastSubBlock := len(sbScan[scanIdx]) - 1
+					lastScanPos := numSbCoeff
+
+					for {
+						if lastScanPos == 0 {
+							lastScanPos = numSbCoeff
+							lastSubBlock--
+						}
+
+						lastScanPos--
+
+						sb := sbScan[scanIdx][lastSubBlock]
+						pos := coeffScan[lastScanPos]
+
+						if int(sb.x)<<2+int(pos.x) == lastX && int(sb.y)<<2+int(pos.y) == lastY {
+							break
+						}
+					}
+
+					got := lastScanTable[log2Size-2][scanIdx][lastY<<uint(log2Size)+lastX]
+					if int(got.sb) != lastSubBlock || int(got.pos) != lastScanPos {
+						t.Fatalf("log2=%d scan=%d (%d,%d): table=(%d,%d) want=(%d,%d)",
+							log2Size, scanIdx, lastX, lastY,
+							got.sb, got.pos, lastSubBlock, lastScanPos)
+					}
+				}
+			}
+		}
+	}
+}

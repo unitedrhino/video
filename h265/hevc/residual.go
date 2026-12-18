@@ -206,6 +206,45 @@ type residualBlock struct {
 	transquantBypass bool
 }
 
+// lastScanPosEntry 记录一个栅格位置的扫描下标：sb 为子块扫描序 i，pos 为
+// 4x4 子块内扫描位 k。
+type lastScanPosEntry struct {
+	sb  uint8
+	pos uint8
+}
+
+// lastScanTable 把末系数的栅格位置 (lastY*n+lastX) 直接映射到其扫描序下标，
+// 按块尺寸与扫描方向索引；统一按 1024 项开表（小块只占前缀），替代
+// decodeResidual 里沿扫描逆序的线性回退搜索（大块最坏 O(全块系数)）。
+// 直接调用 build 函数构建而不是引用 scanOrder：scanOrder 的内容在 init()
+// 中填充，包级变量初始化不保证晚于它，自包含构建无初始化顺序依赖。
+var lastScanTable = func() (t [4][nScanOrders][1024]lastScanPosEntry) {
+	for li := range t {
+		n := 1 << (li + 2)
+
+		var scans [nScanOrders][]scanPos
+		scans[scanDiag] = buildDiagScan(1 << li)
+		scans[scanHor] = buildHorScan(1 << li)
+		scans[scanVer] = buildVerScan(1 << li)
+
+		var coeffScans [nScanOrders][]scanPos
+		coeffScans[scanDiag] = buildDiagScan(4)
+		coeffScans[scanHor] = buildHorScan(4)
+		coeffScans[scanVer] = buildVerScan(4)
+
+		for sc := range nScanOrders {
+			for i, sb := range scans[sc] {
+				for k, pos := range coeffScans[sc] {
+					t[li][sc][(int(sb.y)<<2+int(pos.y))*n+
+						(int(sb.x)<<2+int(pos.x))] = lastScanPosEntry{uint8(i), uint8(k)}
+				}
+			}
+		}
+	}
+
+	return t
+}()
+
 // decodeResidual is the residual_coding syntax of 7.3.8.11. coef receives the
 // transform coefficient levels in raster order and must be zeroed by the
 // caller.
@@ -243,28 +282,10 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 	sbScan := scanOrder[sbLog2][scanIdx]
 	coeffScan := scanOrder[2][scanIdx]
 
-	lastSubBlock := len(sbScan) - 1
-	lastScanPos := numSbCoeff
-
-	for {
-		if lastScanPos == 0 {
-			lastScanPos = numSbCoeff
-			lastSubBlock--
-
-			if lastSubBlock < 0 {
-				return transformSkip, ErrInvalid
-			}
-		}
-
-		lastScanPos--
-
-		sb := sbScan[lastSubBlock]
-		pos := coeffScan[lastScanPos]
-
-		if int(sb.x)<<2+int(pos.x) == lastX && int(sb.y)<<2+int(pos.y) == lastY {
-			break
-		}
-	}
+	// 末系数定位一次查表（TestLastScanTableMatchesSBScan 差分把关），替代
+	// 沿扫描逆序的线性回退搜索；栅格 key = lastY*n + lastX。
+	entry := lastScanTable[b.log2Size-2][scanIdx][lastY<<uint(b.log2Size)+lastX]
+	lastSubBlock, lastScanPos := int(entry.sb), int(entry.pos)
 
 	var (
 		csbf [8 * 8]bool
