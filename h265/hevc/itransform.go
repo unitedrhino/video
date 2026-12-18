@@ -363,6 +363,46 @@ func inverseTransform(coef []int32, n int, dst bool, bitDepth int, extended bool
 	// zero above the last significant coefficient.
 	col, out := s.col[:n], s.out[:n]
 
+	// n==4 热点直线化：色度 4x4 与 4x4 亮度 DST 都不走列核，通用路径的
+	// 运行时步长循环、边界检查和逐元素累积在这里占大头。固定 n=4 后列
+	// 提取成为四次显式加载，两趟结构与中间 clip 完全保留，累加顺序与
+	// 通用形式一致，结果逐像素相同。
+	if n == 4 {
+		blk := s.block[:16]
+
+		for x := range 4 {
+			col[0] = coef[x]
+			col[1] = coef[4+x]
+			col[2] = coef[8+x]
+			col[3] = coef[12+x]
+
+			if dst {
+				idst1D(out, col)
+			} else {
+				idct4(out, col)
+			}
+
+			blk[x] = clip3((out[0]+64)>>7, lo, hi)
+			blk[4+x] = clip3((out[1]+64)>>7, lo, hi)
+			blk[8+x] = clip3((out[2]+64)>>7, lo, hi)
+			blk[12+x] = clip3((out[3]+64)>>7, lo, hi)
+		}
+
+		for y := range 4 {
+			row := blk[y*4 : y*4+4]
+
+			if dst {
+				idst1D(out, row)
+			} else {
+				idct4(out, row)
+			}
+
+			copy(coef[y*4:y*4+4], out)
+		}
+
+		return
+	}
+
 	for x := range n {
 		var acc int32
 

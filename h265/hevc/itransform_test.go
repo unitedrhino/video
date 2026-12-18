@@ -1407,3 +1407,107 @@ func TestDeblockTurnAsm(t *testing.T) {
 		}
 	}
 }
+
+// inverseTransformSlow 是 8.6.4.1 的朴素参考实现，两趟结构与精度口径和
+// 生产形式一致，用于对 inverseTransform 做逐像素差分。
+func inverseTransformSlow(coef []int32, n int, dst bool, bitDepth int, extended bool,
+	s *transformScratch,
+) {
+	rng := transformRange(bitDepth, extended)
+	lo, hi := int32(-1<<rng), int32(1<<rng-1)
+
+	var col, out [32]int32
+
+	for x := range n {
+		for y := range n {
+			col[y] = coef[y*n+x]
+		}
+
+		for y := range n {
+			if dst {
+				var v int32
+
+				for j := range 4 {
+					v += int32(dstMatrix[j][y]) * col[j]
+				}
+
+				out[y] = v
+			} else {
+				naive1D(out[:n], col[:n], n)
+			}
+
+			s.block[y*n+x] = clip3((out[y]+64)>>7, lo, hi)
+		}
+	}
+
+	for y := range n {
+		copy(col[:n], s.block[y*n:y*n+n])
+
+		for x := range n {
+			if dst {
+				var v int32
+
+				for j := range 4 {
+					v += int32(dstMatrix[j][x]) * col[j]
+				}
+
+				out[x] = v
+			} else {
+				naive1D(out[:n], col[:n], n)
+			}
+
+			coef[y*n+x] = out[x]
+		}
+	}
+}
+
+// TestInverseTransformBatched 用随机、极值与全零输入差分合批路径与逐列参考
+// 实现，覆盖 DST、普通 IDCT、扩展精度与全部尺寸。
+func TestInverseTransformBatched(t *testing.T) {
+	var (
+		s, sRef transformScratch
+		r       = rand.New(rand.NewPCG(7, 8))
+	)
+
+	for _, n := range []int{4, 8, 16, 32} {
+		for _, dst := range []bool{false, true} {
+			if dst && n != 4 {
+				continue
+			}
+
+			for _, extended := range []bool{false, true} {
+				for _, kind := range []string{"rand", "extreme", "zero", "sparse"} {
+					src := make([]int32, n*n)
+
+					switch kind {
+					case "rand":
+						for i := range src {
+							src[i] = int32(r.IntN(1<<20) - 1<<19)
+						}
+					case "extreme":
+						for i := range src {
+							src[i] = int32(r.IntN(2))*(1<<19-1) - (1<<19-1)
+						}
+					case "sparse":
+						for i := range n * 2 {
+							src[i] = int32(r.IntN(1<<20) - 1<<19)
+						}
+					}
+
+					got := slices.Clone(src)
+					want := slices.Clone(src)
+
+					inverseTransform(got, n, dst, 8, extended, &s)
+					inverseTransformSlow(want, n, dst, 8, extended, &sRef)
+
+					for i := range got {
+						if got[i] != want[i] {
+							t.Fatalf("n=%d dst=%v ext=%v %s: [%d] = %d, want %d",
+								n, dst, extended, kind, i, got[i], want[i])
+						}
+					}
+				}
+			}
+		}
+	}
+}
