@@ -167,10 +167,33 @@ var cabacTransition = [128][2]uint8{
 	{118, 122}, {123, 119}, {120, 124}, {125, 121}, {122, 126}, {127, 123}, {124, 127}, {126, 125},
 }
 
-// cabacRenormShift 是重归一化移位表，索引为 range>>3。
+// cabacRenormShift 是重归一化移位表,索引为 range>>3。
 var cabacRenormShift = [64]uint8{
 	6, 5, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2,
 	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+}
+
+// cabacDecisionRow 是 encodeDecision 的合并决策表,由下方 init 从
+// cabacRangeLPS 与 cabacTransition 派生,避免热路径两次独立查表。
+// 按 (打包状态, (range>>6)-4) 索引,位布局:
+// bit 0..7   = rangeTabLPS[pStateIdx][col];
+// bit 8..15  = bin=0 时的下一状态 cabacTransition[st][0];
+// bit 16..23 = bin=1 时的下一状态 cabacTransition[st][1]。
+// 编码器按 bin 值 b 直接取 row>>(8+8*b),与原查表语义逐位一致,
+// 由 TestCABACDecisionRowDerived 与差分参考模型测试守护。
+var cabacDecisionRow [128][4]uint32
+
+func init() {
+	for st := 0; st < 128; st++ {
+		for col := 0; col < 4; col++ {
+			lps := uint32(cabacRangeLPS[st>>1][col])
+			// bit8..15 存 bin=0 的转移,bit16..23 存 bin=1 的转移,
+			// 编码器按 bin 值直接移位取列,语义与 cabacTransition[st][b] 一致。
+			cabacDecisionRow[st][col] = lps |
+				uint32(cabacTransition[st][0])<<8 |
+				uint32(cabacTransition[st][1])<<16
+		}
+	}
 }

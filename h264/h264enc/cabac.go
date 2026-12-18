@@ -33,8 +33,8 @@ const (
 
 // cabacEncoder 是 H.264 CABAC 算术编码器状态。
 //
-// 使用顺序:Init → 若干 Decision/DecisionNoUpdate/Bypass/UEBypass → Flush；
-// 宏块之间需要写 end_of_slice_flag=0 时先调用 Terminal，Flush 自带最终 flag=1。
+// 使用顺序:Init → 若干 Decision/DecisionNoUpdate/Bypass/UEBypass → Flush;
+// 宏块之间需要写 end_of_slice_flag=0 时先调用 Terminal,Flush 自带最终 flag=1。
 // 非并发安全;Flush 返回的切片在下次 Init 前有效。
 type cabacEncoder struct {
 	low         int                     // 算术编码器的区间下界 low
@@ -42,7 +42,7 @@ type cabacEncoder struct {
 	queue       int                     // 尚未对齐到输出位置的位数,初始 -9,每输出一字节减 8
 	outstanding int                     // 待回补的 0xFF 字节数量,遇 carry 时统一改成 carry-1
 	buf         []byte                  // 完整输出缓冲,前段为 Init 复制的 prefix
-	pos         int                     // 下一个待写字节在 buf 中的下标,恒等于 len(buf)
+	pos         int                     // 已输出字节数,恒等于 len(buf)(buf 只在 putByte/Flush 追加)
 	start       int                     // CABAC 数据在 buf 中的起始下标,即 prefix 长度
 	state       [cabacNumContexts]uint8 // 460 个上下文的打包状态
 	flushed     bool                    // 是否已执行 Flush,避免重复终止
@@ -105,33 +105,89 @@ func (c *cabacEncoder) DecisionNoUpdate(ctx int, bit bool) {
 //
 // H.264 9.3.4.3.2:先按当前状态取 rangeLPS,再根据 bin 是否为 MPS 决定是否切换到
 // LPS 子区间,更新上下文状态,最后按 range 大小重归一化并输出字节。
+// 为降低热点开销,renorm 与 putByte 快路径手工内联到本函数,区间查表与状态
+// 转移合并为 cabacDecisionRow 的一次读取;语义与原先独立查表完全一致,
+// 由 TestCABACDecisionRowDerived 与差分参考模型测试守护。
 func (c *cabacEncoder) encodeDecision(ctx int, bit bool) {
 	st := c.state[ctx]
-	rangeLPS := int(cabacRangeLPS[st>>1][(c.rng>>6)-4])
-	c.rng -= rangeLPS
-	b := 0
+	row := cabacDecisionRow[st][(c.rng>>6)-4]
+	lps := int(row & 0xff)
+	c.rng -= lps
+	// bin 与 MPS 不同取 LPS 子区间;转移列按 bin 值选择,与原
+	// cabacTransition[st][b] 语义逐位一致(表列已按 mps 位交换)。
+	b := uint32(0)
 	if bit {
 		b = 1
 	}
-	if b != int(st&1) {
+	if b != uint32(st&1) {
 		c.low += c.rng
 		c.low = int(int32(c.low))
-		c.rng = rangeLPS
+		c.rng = lps
 	}
-	c.state[ctx] = cabacTransition[st][b]
-	c.renorm()
+	c.state[ctx] = uint8(row >> (8 + 8*b))
+
+	// 内联 renorm:range 左移回 [256,511],low 与 queue 同步左移。
+	shift := int(cabacRenormShift[c.rng>>3])
+	c.rng <<= shift
+	c.low = int(int32(c.low << uint(shift)))
+	// 内联 putByte:queue 为负时本字节延后输出。
+	q := c.queue + shift
+	if q < 0 {
+		c.queue = q
+		return
+	}
+	out := c.low >> uint(q+10)
+	c.low &= (1 << uint(q+10)) - 1
+	c.queue = q - 8
+	if out&0xff == 0xff {
+		// 该字节可能被后续 carry 改变,先计入 outstanding 延后补写。
+		c.outstanding++
+		return
+	}
+	carry := out >> 8
+	// buf 长度恒等于 pos(见类型注释),按长度回写 carry 可省去 pos 越界检查。
+	p := len(c.buf)
+	if p > 0 {
+		c.buf[p-1] += byte(carry)
+	}
+	for ; c.outstanding > 0; c.outstanding-- {
+		c.buf = append(c.buf, byte(carry-1))
+	}
+	c.buf = append(c.buf, byte(out))
+	c.pos = len(c.buf)
 }
 
 // Bypass 编码一个旁路 bin,不涉及上下文状态。
 // bit 为 true 表示 bin=1;旁路 bin 使用等概率区间,只做一次移位。
+// renorm 后 queue 必为负,故 putByte 快路径手工内联,慢路径才进 putByte。
 func (c *cabacEncoder) Bypass(bit bool) {
 	c.low = int(int32(c.low << 1))
 	if bit {
 		c.low += c.rng
 		c.low = int(int32(c.low))
 	}
-	c.queue++
-	c.putByte()
+	q := c.queue + 1
+	if q < 0 {
+		c.queue = q
+		return
+	}
+	out := c.low >> uint(q+10)
+	c.low &= (1 << uint(q+10)) - 1
+	c.queue = q - 8
+	if out&0xff == 0xff {
+		c.outstanding++
+		return
+	}
+	carry := out >> 8
+	p := len(c.buf)
+	if p > 0 {
+		c.buf[p-1] += byte(carry)
+	}
+	for ; c.outstanding > 0; c.outstanding-- {
+		c.buf = append(c.buf, byte(carry-1))
+	}
+	c.buf = append(c.buf, byte(out))
+	c.pos = len(c.buf)
 }
 
 // Terminal 编码终止 bin(H.264 9.3.4.3.5),供 end_of_slice_flag 使用。
@@ -161,8 +217,32 @@ func (c *cabacEncoder) UEBypass(expBits int, val int) {
 		k -= i
 		c.low = int(int32(c.low << uint(i)))
 		c.low = int(int32(c.low + int(((x>>uint(k))&0xff)*uint32(c.rng))))
-		c.queue += i
-		c.putByte()
+		// renorm 之后 queue 必为负,先走延后路径;putByte 只在凑满 8 位时进入。
+		q := c.queue + i
+		if q < 0 {
+			c.queue = q
+			if k <= 0 {
+				break
+			}
+			continue
+		}
+		out := c.low >> uint(q+10)
+		c.low &= (1 << uint(q+10)) - 1
+		c.queue = q - 8
+		if out&0xff == 0xff {
+			c.outstanding++
+		} else {
+			carry := out >> 8
+			p := len(c.buf)
+			if p > 0 {
+				c.buf[p-1] += byte(carry)
+			}
+			for ; c.outstanding > 0; c.outstanding-- {
+				c.buf = append(c.buf, byte(carry-1))
+			}
+			c.buf = append(c.buf, byte(out))
+			c.pos = len(c.buf)
+		}
 		if k <= 0 {
 			break
 		}
@@ -203,7 +283,6 @@ func (c *cabacEncoder) Flush(frameNum int) []byte {
 	c.putByte()
 	for ; c.outstanding > 0; c.outstanding-- {
 		c.buf = append(c.buf, 0xff)
-		c.pos++
 	}
 	c.flushed = true
 	return c.buf
@@ -211,6 +290,8 @@ func (c *cabacEncoder) Flush(frameNum int) []byte {
 
 // renorm 按 range 大小执行重归一化(H.264 9.3.3.2.3):
 // range 左移到 [256,511],low 与 queue 同步左移,并尝试输出完整字节。
+// 完整字节输出统一走 putByte;Decision/Bypass/UEBypass 的热路径各自内联快路径,
+// 慢路径(0xFF 挂起、carry 回写)仍收敛到本实现以保证行为一致。
 func (c *cabacEncoder) renorm() {
 	shift := int(cabacRenormShift[c.rng>>3])
 	c.rng <<= shift
@@ -238,13 +319,14 @@ func (c *cabacEncoder) putByte() {
 		return
 	}
 	carry := out >> 8
-	if c.pos > 0 {
-		c.buf[c.pos-1] += byte(carry)
+	// buf 长度恒等于 pos,按长度回写 carry 可省去 pos 越界检查。
+	p := len(c.buf)
+	if p > 0 {
+		c.buf[p-1] += byte(carry)
 	}
 	for ; c.outstanding > 0; c.outstanding-- {
 		c.buf = append(c.buf, byte(carry-1))
-		c.pos++
 	}
 	c.buf = append(c.buf, byte(out))
-	c.pos++
+	c.pos = len(c.buf)
 }

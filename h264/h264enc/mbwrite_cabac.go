@@ -571,48 +571,59 @@ func cabacResidualBlock(cb *cabacEncoder, quant []int16, count, cbfBase, sigBase
 	return nnz
 }
 
+// absLevel1Tab 是 level 上下文增量表:abs_level_g1 前四系数后归零。
+var absLevel1Tab = [8]int{1, 2, 3, 4, 0, 0, 0, 0}
+
+// absLevelGT1Tab 是 abs_level_g2 上下文增量表。
+var absLevelGT1Tab = [8]int{5, 5, 5, 5, 6, 7, 8, 9}
+
+// transitionOneTab 是 value==1 时 node 状态转移表。
+var transitionOneTab = [8]int{1, 2, 3, 3, 4, 5, 6, 7}
+
+// transitionGT1Tab 是 value>1 时 node 状态转移表。
+var transitionGT1Tab = [8]int{4, 4, 4, 4, 5, 6, 7, 7}
+
 // cabacResidualData 按 H.264 CABAC 的 significant/last/level 顺序写出一个非零残差块。
+// 单趟扫描同时定位最后非零系数、收集非零系数并写 significant/last bins,
+// 避免原先定位 last 与收集系数的两趟重复 cabacCoeffAt。
 func cabacResidualData(cb *cabacEncoder, quant []int16, count, sigBase, lastBase, levelBase int) {
-	last := count - 1
-	for last > 0 && cabacCoeffAt(quant, count, last) == 0 {
-		last--
-	}
+	scan := cabacScanTable(count)
 	var coeffs [16]int
 	coeffCount := 0
-	for i := 0; i <= last; i++ {
-		coeff := cabacCoeffAt(quant, count, i)
+	last := -1
+	for i := 0; i < count; i++ {
+		coeff := int(quant[scan[i]])
 		if coeff != 0 {
 			coeffs[coeffCount] = coeff
 			coeffCount++
-		}
-		if i == count-1 {
-			// 块末尾非零系数由解码端推断，不写 significant/last。
-			break
-		}
-		if coeff != 0 {
-			cb.Decision(sigBase+i, true)
-			if i == last {
-				cb.Decision(lastBase+i, true)
-				break
-			}
-			cb.Decision(lastBase+i, false)
-		} else {
-			cb.Decision(sigBase+i, false)
+			last = i
 		}
 	}
+	// 块末尾非零系数由解码端推断,不写 significant/last。
+	for i := 0; i <= last; i++ {
+		if i == count-1 {
+			break
+		}
+		if int(quant[scan[i]]) == 0 {
+			cb.Decision(sigBase+i, false)
+			continue
+		}
+		cb.Decision(sigBase+i, true)
+		if i == last {
+			cb.Decision(lastBase+i, true)
+			break
+		}
+		cb.Decision(lastBase+i, false)
+	}
 
-	absLevel1 := [8]int{1, 2, 3, 4, 0, 0, 0, 0}
-	absLevelGT1 := [8]int{5, 5, 5, 5, 6, 7, 8, 9}
-	transitionOne := [8]int{1, 2, 3, 3, 4, 5, 6, 7}
-	transitionGT1 := [8]int{4, 4, 4, 4, 5, 6, 7, 7}
 	node := 0
 	for i := coeffCount - 1; i >= 0; i-- {
 		coeff := coeffs[i]
 		value := absInt(coeff)
-		ctx := levelBase + absLevel1[node]
+		ctx := levelBase + absLevel1Tab[node]
 		if value > 1 {
 			cb.Decision(ctx, true)
-			ctx = levelBase + absLevelGT1[node]
+			ctx = levelBase + absLevelGT1Tab[node]
 			for j := min(value, 15) - 2; j > 0; j-- {
 				cb.Decision(ctx, true)
 			}
@@ -621,27 +632,46 @@ func cabacResidualData(cb *cabacEncoder, quant []int16, count, sigBase, lastBase
 			} else {
 				cb.UEBypass(0, value-15)
 			}
-			node = transitionGT1[node]
+			node = transitionGT1Tab[node]
 		} else {
 			cb.Decision(ctx, false)
-			node = transitionOne[node]
+			node = transitionOneTab[node]
 		}
 		cb.Bypass(coeff < 0)
 	}
 }
 
+// cabacScanLuma16 是 16 系数块的 CABAC 扫描序到 minih264 转置量化布局的映射。
+var cabacScanLuma16 = [16]int{0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15}
+
+// cabacScanLuma15 是 15 系数 AC 块(排除直流)的扫描映射。
+var cabacScanLuma15 = [15]int{4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15}
+
+// cabacScanChroma4 是 2x2 色度直流块的正序扫描映射。
+var cabacScanChroma4 = [4]int{0, 1, 2, 3}
+
+// cabacScanTable 按 count 优雅地选择扫描表,供 cabacCoeffAt 与残差快路径共用。
+func cabacScanTable(count int) []int {
+	switch count {
+	case 4:
+		return cabacScanChroma4[:]
+	case 15:
+		return cabacScanLuma15[:]
+	default:
+		return cabacScanLuma16[:]
+	}
+}
+
 // cabacCoeffAt 按 CABAC 扫描顺序读取 minih264 的转置量化布局。
-// 16 系数块使用完整 zigzag 逆序，15 系数 AC 块排除直流后单独逆序，2x2 色度直流使用正序。
+// 16 系数块使用完整 zigzag 逆序,15 系数 AC 块排除直流后单独逆序,2x2 色度直流使用正序。
 func cabacCoeffAt(quant []int16, count, scan int) int {
 	if count == 4 {
 		return int(quant[scan])
 	}
 	if count == 15 {
-		scanTable := [15]int{4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15}
-		return int(quant[scanTable[scan]])
+		return int(quant[cabacScanLuma15[scan]])
 	}
-	scanTable := [16]int{0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15}
-	return int(quant[scanTable[scan]])
+	return int(quant[cabacScanLuma16[scan]])
 }
 
 // absInt 返回整数绝对值。
