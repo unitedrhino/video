@@ -298,7 +298,6 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 
 	sbLog2 := b.log2Size - 2
 	sbScan := scanOrder[sbLog2][scanIdx]
-	coeffScan := scanOrder[2][scanIdx]
 
 	// 末系数定位一次查表（TestLastScanTableMatchesSBScan 差分把关），替代
 	// 沿扫描逆序的线性回退搜索；栅格 key = lastY*n + lastX。
@@ -366,6 +365,27 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 		// 9.3.4.2.5 varies with the coefficient only through its place inside
 		// the sub-block; everything else is fixed for the whole of it.
 		sigSet := newSigCtxSet(xS, yS, b.log2Size, b.cIdx, scanIdx, prevCsbf, flatCtx)
+		var ctxScan [numSbCoeff]int
+		switch {
+		case sigSet.flat:
+			for k := range ctxScan {
+				ctxScan[k] = sigSet.base
+			}
+		case sigSet.is4x4:
+			tbl := &sigCtxScan4x4[scanIdx]
+			for k := range ctxScan {
+				ctxScan[k] = sigSet.small + int(tbl[k])
+			}
+		default:
+			tbl := &sigCtxScan[scanIdx][sigSet.prevCsbf]
+			for k := range ctxScan {
+				ctxScan[k] = sigSet.base + int(tbl[k])
+			}
+			if sigSet.sbDC {
+				// 三种扫描序的 k=0 均为 (0,0)。
+				ctxScan[0] = sigSet.dc
+			}
+		}
 
 		for k := start; k >= 0; k-- {
 			if k == 0 && inferSbDcSig && sigBits&^1 == 0 {
@@ -376,7 +396,7 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 				continue
 			}
 
-			if c.decodeBin(ctxSignificantCoeffFlag+sigSet.at(int(coeffScan[k].x), int(coeffScan[k].y))) != 0 {
+			if c.decodeBin(ctxSignificantCoeffFlag+ctxScan[k]) != 0 {
 				sigBits |= uint16(1) << uint(k)
 			}
 		}
@@ -675,5 +695,32 @@ var sigCtxByCsbf = func() [4][numSbCoeff]uint8 {
 		}
 	}
 
+	return t
+}()
+
+// sigCtxScan 为每个扫描序、邻子块标志与 4x4 内扫描下标预计算 sigCtxByCsbf
+// 偏移；sigCtxScan4x4 对应 4x4 变换块直接使用的 sigCtxMap4x4。
+var sigCtxScan = func() [nScanOrders][4][numSbCoeff]uint8 {
+	var t [nScanOrders][4][numSbCoeff]uint8
+	scans := [nScanOrders][]scanPos{buildDiagScan(4), buildHorScan(4), buildVerScan(4)}
+	for sc := range nScanOrders {
+		for k, p := range scans[sc] {
+			idx := int(p.y)<<2 | int(p.x)
+			for csbf := range 4 {
+				t[sc][csbf][k] = sigCtxByCsbf[csbf][idx]
+			}
+		}
+	}
+	return t
+}()
+
+var sigCtxScan4x4 = func() [nScanOrders][numSbCoeff]uint8 {
+	var t [nScanOrders][numSbCoeff]uint8
+	scans := [nScanOrders][]scanPos{buildDiagScan(4), buildHorScan(4), buildVerScan(4)}
+	for sc := range nScanOrders {
+		for k, p := range scans[sc] {
+			t[sc][k] = sigCtxMap4x4[int(p.y)<<2|int(p.x)]
+		}
+	}
 	return t
 }()
