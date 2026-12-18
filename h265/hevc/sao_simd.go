@@ -133,10 +133,42 @@ func saoBandRowSIMD8(dst, src []uint8, n, band int, offset *[4]int32, shift int,
 	}
 	neg := [4]bool{offset[0] < 0, offset[1] < 0, offset[2] < 0, offset[3] < 0}
 
-	// 行切片是平面尾部视图,长度只保证覆盖 n 个样本;固定 16 字节
-	// 读按 n、写按 len(dst) 收尾,行尾残段交标量。
+	// 行切片是平面尾部视图,长度只保证覆盖 n 个样本;固定向量读按 n/写按 len(dst) 收尾。
 	m := min(n, len(dst), len(src))
 	x := 0
+	if archsimd.X86.AVX512() {
+		// 32 像素 AVX-512 路径：常量广播后主循环省去每批构造与掩码数组装载。
+		mv32 := archsimd.BroadcastUint16x32(mul)
+		bv32 := archsimd.BroadcastUint16x32(uint16(band))
+		b3132 := archsimd.BroadcastUint16x32(31)
+		c25532 := archsimd.BroadcastUint16x32(255)
+		var ks32 [4]archsimd.Uint16x32
+		var offs32 [4]archsimd.Uint16x32
+		for j := range 4 {
+			ks32[j] = archsimd.BroadcastUint16x32(uint16(j))
+			o := uint16(offset[j])
+			if offset[j] < 0 {
+				o = uint16(-offset[j])
+			}
+			offs32[j] = archsimd.BroadcastUint16x32(o)
+		}
+		for ; x+32 <= m; x += 32 {
+			v := archsimd.LoadUint8x32(src[x : x+32]).ExtendToUint16()
+			k := v.MulHigh(mv32).Sub(bv32).And(b3132)
+			out := v
+			for j := range 4 {
+				var sel archsimd.Uint16x32
+				if neg[j] {
+					sel = v.SubSaturated(offs32[j])
+				} else {
+					sel = v.AddSaturated(offs32[j])
+				}
+				out = sel.Merge(out, k.Equal(ks32[j]))
+			}
+			out = v.Merge(out, k.Greater(ks32[3])).Min(c25532)
+			out.SaturateToUint8().Store(dst[x : x+32])
+		}
+	}
 	for ; x+16 <= m; x += 16 {
 		v := archsimd.LoadUint8x16(src[x : x+16]).ExtendToUint16()
 
@@ -204,11 +236,35 @@ func saoEdgeRowSIMD8(dst, src, na, nb []uint8, n int, offset *[4]int32, maxV int
 		archsimd.LoadUint16x16Array(&mOff[3]),
 	}
 
-	// 行切片只保证 n 个样本可用,固定 16 字节读以源/邻居/写侧最短
-	// 切片收尾,避免行尾越界;残段交标量逐像素。
+	// 行切片只保证 n 个样本可用,固定向量读以源/邻居/写侧最短切片收尾,避免越界;残段交标量。
 	m := min(n, len(dst), len(src), len(na), len(nb))
 
 	x := 0
+	if archsimd.X86.AVX512() {
+		c25532 := archsimd.BroadcastUint16x32(255)
+		var offs32 [4]archsimd.Uint16x32
+		for j := range 4 {
+			o := uint16(offset[j])
+			if offset[j] < 0 {
+				o = uint16(-offset[j])
+			}
+			offs32[j] = archsimd.BroadcastUint16x32(o)
+		}
+		for ; x+32 <= m; x += 32 {
+			v := archsimd.LoadUint8x32(src[x : x+32]).ExtendToUint16()
+			va := archsimd.LoadUint8x32(na[x : x+32]).ExtendToUint16()
+			vb := archsimd.LoadUint8x32(nb[x : x+32]).ExtendToUint16()
+			ltA, gtA, eqA := v.Less(va), v.Greater(va), v.Equal(va)
+			ltB, gtB, eqB := v.Less(vb), v.Greater(vb), v.Equal(vb)
+			out := v
+			out = v.AddSaturated(offs32[0]).Merge(out, ltA.And(ltB))
+			out = v.AddSaturated(offs32[1]).Merge(out, ltA.And(eqB).Or(eqA.And(ltB)))
+			out = v.SubSaturated(offs32[2]).Merge(out, gtA.And(eqB).Or(eqA.And(gtB)))
+			out = v.SubSaturated(offs32[3]).Merge(out, gtA.And(gtB))
+			out = out.Min(c25532)
+			out.SaturateToUint8().Store(dst[x : x+32])
+		}
+	}
 	for ; x+16 <= m; x += 16 {
 		v := archsimd.LoadUint8x16(src[x : x+16]).ExtendToUint16()
 		va := archsimd.LoadUint8x16(na[x : x+16]).ExtendToUint16()
