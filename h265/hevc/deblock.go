@@ -629,32 +629,81 @@ func deblockChromaPair[P pixel](cb, cr []P, stride, x, y, n int, vertical bool,
 	base := y*stride + x
 	maxV := int32(1<<bitDepth - 1)
 
-	for l := range n {
-		off := base + l*line
+	// noP/noQ 是整条边的固定属性，按四个组合各形成一条无逐行分支的直线
+	// 循环；两侧都被 bypass 禁滤时不产生任何写回，直接返回。cb 与 cr 仍按
+	// 先后顺序逐行处理，保证写回顺序与逐行调用完全一致。
+	switch {
+	case !noP && !noQ:
+		for l := range n {
+			off := base + l*line
 
-		if tcCb != 0 {
-			chromaLine(cb, off, step, tcCb, maxV, noP, noQ)
+			if tcCb != 0 {
+				chromaBoth(cb, off, step, tcCb, maxV)
+			}
+
+			if tcCr != 0 {
+				chromaBoth(cr, off, step, tcCr, maxV)
+			}
 		}
 
-		if tcCr != 0 {
-			chromaLine(cr, off, step, tcCr, maxV, noP, noQ)
+	case noP && noQ:
+		return
+
+	case noP:
+		for l := range n {
+			off := base + l*line
+
+			if tcCb != 0 {
+				chromaQOnly(cb, off, step, tcCb, maxV)
+			}
+
+			if tcCr != 0 {
+				chromaQOnly(cr, off, step, tcCr, maxV)
+			}
+		}
+
+	default:
+		for l := range n {
+			off := base + l*line
+
+			if tcCb != 0 {
+				chromaPOnly(cb, off, step, tcCb, maxV)
+			}
+
+			if tcCr != 0 {
+				chromaPOnly(cr, off, step, tcCr, maxV)
+			}
 		}
 	}
 }
 
-func chromaLine[P pixel](plane []P, off, step int, tc, maxV int32, noP, noQ bool) {
+// chromaBoth 在两侧都允许写回时同时更新 p0 与 q0，避免逐样本检查 noFilter。
+func chromaBoth[P pixel](plane []P, off, step int, tc, maxV int32) {
 	p0, p1 := int32(plane[off-step]), int32(plane[off-2*step])
 	q0, q1 := int32(plane[off]), int32(plane[off+step])
 
 	delta := clip3((((q0-p0)<<2)+p1-q1+4)>>3, -tc, tc)
 
-	if !noP {
-		plane[off-step] = P(clip3(p0+delta, 0, maxV))
-	}
+	plane[off-step] = P(clip3(p0+delta, 0, maxV))
+	plane[off] = P(clip3(q0-delta, 0, maxV))
+}
 
-	if !noQ {
-		plane[off] = P(clip3(q0-delta, 0, maxV))
-	}
+// chromaPOnly 仅 p 侧允许写回时只更新 p0。
+func chromaPOnly[P pixel](plane []P, off, step int, tc, maxV int32) {
+	p0, p1 := int32(plane[off-step]), int32(plane[off-2*step])
+	q0, q1 := int32(plane[off]), int32(plane[off+step])
+
+	delta := clip3((((q0-p0)<<2)+p1-q1+4)>>3, -tc, tc)
+	plane[off-step] = P(clip3(p0+delta, 0, maxV))
+}
+
+// chromaQOnly 仅 q 侧允许写回时只更新 q0。
+func chromaQOnly[P pixel](plane []P, off, step int, tc, maxV int32) {
+	p0, p1 := int32(plane[off-step]), int32(plane[off-2*step])
+	q0, q1 := int32(plane[off]), int32(plane[off+step])
+
+	delta := clip3((((q0-p0)<<2)+p1-q1+4)>>3, -tc, tc)
+	plane[off] = P(clip3(q0-delta, 0, maxV))
 }
 
 // filterEdge is the filterEdgeFlag derivation of 8.7.2, which suppresses
