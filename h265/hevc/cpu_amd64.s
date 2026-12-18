@@ -34,8 +34,8 @@ no:
 	MOVB $0, ret+0(FP)
 	RET
 
-// cpuidAVX512ICL reports whether the CPU has the Ice Lake AVX-512 feature set
-// and the OS saves the ZMM state.
+// cpuidAVX512ICL reports whether the CPU has baseline AVX-512 F+CD+BW+DQ+VL
+// (the features the kernels use) and the OS saves the ZMM state.
 TEXT ·cpuidAVX512ICL(SB), NOSPLIT, $0-1
 	MOVL $0, AX
 	CPUID
@@ -62,11 +62,8 @@ TEXT ·cpuidAVX512ICL(SB), NOSPLIT, $0-1
 	MOVL $7, AX
 	MOVL $0, CX
 	CPUID
-	ANDL $0xd0230000, BX // F, DQ, IFMA, CD, BW, VL
-	CMPL BX, $0xd0230000
-	JNE  noicl
-	ANDL $0x00005f42, CX // VBMI, VBMI2, GFNI, VAES, VPCLMULQDQ, VNNI, BITALG, VPOPCNTDQ
-	CMPL CX, $0x00005f42
+	ANDL $0xd0030000, BX // F, DQ, CD, BW, VL (kernels do not use IFMA/VBMI/VNNI)
+	CMPL BX, $0xd0030000
 	JNE  noicl
 
 	MOVB $1, ret+0(FP)
