@@ -85,114 +85,85 @@ func saoBandRowSIMD8(dst, src []uint8, n, band int, offset *[4]int32, shift int,
 	if n == 0 {
 		return
 	}
-
-	// 魔数乘法要求 shift∈[1,15]:shift=0 时 1<<16 溢出,越界回标量。
 	if maxV != 255 || shift < 1 || shift > 15 {
 		saoBandRowScalar8(dst, src[:n], band, offset, shift, maxV)
-
 		return
 	}
-
-	// v>>shift 用魔数乘法:magic=1<<(16-shift),mulhu(v,magic)>>16 恰为
-	// v>>shift,规避 AVX2 缺失的 16 位变量移位。
-	magic := [16]uint16{}
-	bandV := [16]uint16{}
-	mOff := [4][16]uint16{}
-	mul := uint16(1) << uint(16-shift)
-	for i := range magic {
-		magic[i] = mul
-		bandV[i] = uint16(band)
-	}
-
-	for j, o := range offset {
-		v := uint16(o)
-		if o < 0 {
-			v = uint16(-o)
-		}
-
-		for i := range mOff[j] {
-			mOff[j][i] = v
-		}
-	}
-
-	mv := archsimd.LoadUint16x16Array(&magic)
-	bv := archsimd.LoadUint16x16Array(&bandV)
-	b31 := archsimd.LoadUint16x16Array(&saoB31)
-	c255 := archsimd.LoadUint16x16Array(&saoC255)
-	ks := [4]archsimd.Uint16x16{
-		archsimd.LoadUint16x16Array(&saoK0),
-		archsimd.LoadUint16x16Array(&saoK1),
-		archsimd.LoadUint16x16Array(&saoK2),
-		archsimd.LoadUint16x16Array(&saoK3),
-	}
-	offs := [4]archsimd.Uint16x16{
-		archsimd.LoadUint16x16Array(&mOff[0]),
-		archsimd.LoadUint16x16Array(&mOff[1]),
-		archsimd.LoadUint16x16Array(&mOff[2]),
-		archsimd.LoadUint16x16Array(&mOff[3]),
-	}
-	neg := [4]bool{offset[0] < 0, offset[1] < 0, offset[2] < 0, offset[3] < 0}
-
-	// 行切片是平面尾部视图,长度只保证覆盖 n 个样本;固定向量读按 n/写按 len(dst) 收尾。
 	m := min(n, len(dst), len(src))
 	x := 0
-	if archsimd.X86.AVX512() {
-		// 32 像素 AVX-512 路径：常量广播后主循环省去每批构造与掩码数组装载。
-		mv32 := archsimd.BroadcastUint16x32(mul)
-		bv32 := archsimd.BroadcastUint16x32(uint16(band))
-		b3132 := archsimd.BroadcastUint16x32(31)
-		c25532 := archsimd.BroadcastUint16x32(255)
-		var ks32 [4]archsimd.Uint16x32
-		var offs32 [4]archsimd.Uint16x32
-		for j := range 4 {
-			ks32[j] = archsimd.BroadcastUint16x32(uint16(j))
-			o := uint16(offset[j])
-			if offset[j] < 0 {
-				o = uint16(-offset[j])
-			}
-			offs32[j] = archsimd.BroadcastUint16x32(o)
+	mul := uint16(1) << uint(16-shift)
+	var mag [4]uint16
+	var neg [4]bool
+	for j := range 4 {
+		neg[j] = offset[j] < 0
+		v := uint16(offset[j])
+		if neg[j] {
+			v = uint16(-offset[j])
+		}
+		mag[j] = v
+	}
+	// 32 像素 AVX-512 主循环：常量只在有足够长度时广播构造。
+	if m >= 32 && archsimd.X86.AVX512() {
+		mv := archsimd.BroadcastUint16x32(mul)
+		bv := archsimd.BroadcastUint16x32(uint16(band))
+		b31 := archsimd.BroadcastUint16x32(31)
+		c255 := archsimd.BroadcastUint16x32(255)
+		ks := [4]archsimd.Uint16x32{
+			archsimd.BroadcastUint16x32(0), archsimd.BroadcastUint16x32(1),
+			archsimd.BroadcastUint16x32(2), archsimd.BroadcastUint16x32(3),
+		}
+		offs := [4]archsimd.Uint16x32{
+			archsimd.BroadcastUint16x32(mag[0]), archsimd.BroadcastUint16x32(mag[1]),
+			archsimd.BroadcastUint16x32(mag[2]), archsimd.BroadcastUint16x32(mag[3]),
 		}
 		for ; x+32 <= m; x += 32 {
 			v := archsimd.LoadUint8x32(src[x : x+32]).ExtendToUint16()
-			k := v.MulHigh(mv32).Sub(bv32).And(b3132)
+			k := v.MulHigh(mv).Sub(bv).And(b31)
 			out := v
 			for j := range 4 {
 				var sel archsimd.Uint16x32
 				if neg[j] {
-					sel = v.SubSaturated(offs32[j])
+					sel = v.SubSaturated(offs[j])
 				} else {
-					sel = v.AddSaturated(offs32[j])
+					sel = v.AddSaturated(offs[j])
 				}
-				out = sel.Merge(out, k.Equal(ks32[j]))
+				out = sel.Merge(out, k.Equal(ks[j]))
 			}
-			out = v.Merge(out, k.Greater(ks32[3])).Min(c25532)
+			out = v.Merge(out, k.Greater(ks[3])).Min(c255)
 			out.SaturateToUint8().Store(dst[x : x+32])
 		}
 	}
-	for ; x+16 <= m; x += 16 {
-		v := archsimd.LoadUint8x16(src[x : x+16]).ExtendToUint16()
-
-		// k=(v>>shift-band)&31:差值按 2^16 环绕后低 5 位与标量一致。
-		k := v.MulHigh(mv).Sub(bv).And(b31)
-
-		out := v
-		for j := range 4 {
-			sel := v // 偏移按符号走饱和加/减,天然保持 16 位不回绕。
-			if neg[j] {
-				sel = v.SubSaturated(offs[j])
-			} else {
-				sel = v.AddSaturated(offs[j])
-			}
-
-			out = sel.Merge(out, k.Equal(ks[j]))
+	// 16 像素 AVX2 主循环（旧 CPU 或不足 32 的尾段）。
+	if x+16 <= m {
+		mv := archsimd.BroadcastUint16x16(mul)
+		bv := archsimd.BroadcastUint16x16(uint16(band))
+		b31 := archsimd.BroadcastUint16x16(31)
+		c255 := archsimd.BroadcastUint16x16(255)
+		ks := [4]archsimd.Uint16x16{
+			archsimd.BroadcastUint16x16(0), archsimd.BroadcastUint16x16(1),
+			archsimd.BroadcastUint16x16(2), archsimd.BroadcastUint16x16(3),
 		}
-
-		// 未命中 band 的样本保持源值。
-		out = v.Merge(out, k.Greater(ks[3])).Min(c255)
-
-		out.SaturateToUint8().Store(dst[x : x+16])
+		offs := [4]archsimd.Uint16x16{
+			archsimd.BroadcastUint16x16(mag[0]), archsimd.BroadcastUint16x16(mag[1]),
+			archsimd.BroadcastUint16x16(mag[2]), archsimd.BroadcastUint16x16(mag[3]),
+		}
+		for ; x+16 <= m; x += 16 {
+			v := archsimd.LoadUint8x16(src[x : x+16]).ExtendToUint16()
+			k := v.MulHigh(mv).Sub(bv).And(b31)
+			out := v
+			for j := range 4 {
+				var sel archsimd.Uint16x16
+				if neg[j] {
+					sel = v.SubSaturated(offs[j])
+				} else {
+					sel = v.AddSaturated(offs[j])
+				}
+				out = sel.Merge(out, k.Equal(ks[j]))
+			}
+			out = v.Merge(out, k.Greater(ks[3])).Min(c255)
+			out.SaturateToUint8().Store(dst[x : x+16])
+		}
 	}
-
 	if x < n {
 		end := min(n, len(dst), len(src))
 		if x < end {
@@ -208,47 +179,25 @@ func saoEdgeRowSIMD8(dst, src, na, nb []uint8, n int, offset *[4]int32, maxV int
 	if n == 0 {
 		return
 	}
-
-	// 符号异常(理论不可达)时按 n 回标量,切片只保证 n 个样本可用。
 	if maxV != 255 || offset[0] < 0 || offset[1] < 0 || offset[2] > 0 || offset[3] > 0 {
 		saoEdgeRowScalar8(dst, src[:n], na[:n], nb[:n], offset, maxV)
-
 		return
 	}
-
-	mOff := [4][16]uint16{}
-	for j, o := range offset {
-		v := uint16(o)
-		if o < 0 {
-			v = uint16(-o)
-		}
-
-		for i := range mOff[j] {
-			mOff[j][i] = v
-		}
-	}
-
-	c255 := archsimd.LoadUint16x16Array(&saoC255)
-	offs := [4]archsimd.Uint16x16{
-		archsimd.LoadUint16x16Array(&mOff[0]),
-		archsimd.LoadUint16x16Array(&mOff[1]),
-		archsimd.LoadUint16x16Array(&mOff[2]),
-		archsimd.LoadUint16x16Array(&mOff[3]),
-	}
-
-	// 行切片只保证 n 个样本可用,固定向量读以源/邻居/写侧最短切片收尾,避免越界;残段交标量。
 	m := min(n, len(dst), len(src), len(na), len(nb))
-
 	x := 0
-	if archsimd.X86.AVX512() {
-		c25532 := archsimd.BroadcastUint16x32(255)
-		var offs32 [4]archsimd.Uint16x32
-		for j := range 4 {
-			o := uint16(offset[j])
-			if offset[j] < 0 {
-				o = uint16(-offset[j])
-			}
-			offs32[j] = archsimd.BroadcastUint16x32(o)
+	var mag [4]uint16
+	for j := range 4 {
+		v := uint16(offset[j])
+		if offset[j] < 0 {
+			v = uint16(-offset[j])
+		}
+		mag[j] = v
+	}
+	if m >= 32 && archsimd.X86.AVX512() {
+		c255 := archsimd.BroadcastUint16x32(255)
+		offs := [4]archsimd.Uint16x32{
+			archsimd.BroadcastUint16x32(mag[0]), archsimd.BroadcastUint16x32(mag[1]),
+			archsimd.BroadcastUint16x32(mag[2]), archsimd.BroadcastUint16x32(mag[3]),
 		}
 		for ; x+32 <= m; x += 32 {
 			v := archsimd.LoadUint8x32(src[x : x+32]).ExtendToUint16()
@@ -257,34 +206,35 @@ func saoEdgeRowSIMD8(dst, src, na, nb []uint8, n int, offset *[4]int32, maxV int
 			ltA, gtA, eqA := v.Less(va), v.Greater(va), v.Equal(va)
 			ltB, gtB, eqB := v.Less(vb), v.Greater(vb), v.Equal(vb)
 			out := v
-			out = v.AddSaturated(offs32[0]).Merge(out, ltA.And(ltB))
-			out = v.AddSaturated(offs32[1]).Merge(out, ltA.And(eqB).Or(eqA.And(ltB)))
-			out = v.SubSaturated(offs32[2]).Merge(out, gtA.And(eqB).Or(eqA.And(gtB)))
-			out = v.SubSaturated(offs32[3]).Merge(out, gtA.And(gtB))
-			out = out.Min(c25532)
+			out = v.AddSaturated(offs[0]).Merge(out, ltA.And(ltB))
+			out = v.AddSaturated(offs[1]).Merge(out, ltA.And(eqB).Or(eqA.And(ltB)))
+			out = v.SubSaturated(offs[2]).Merge(out, gtA.And(eqB).Or(eqA.And(gtB)))
+			out = v.SubSaturated(offs[3]).Merge(out, gtA.And(gtB))
+			out = out.Min(c255)
 			out.SaturateToUint8().Store(dst[x : x+32])
 		}
 	}
-	for ; x+16 <= m; x += 16 {
-		v := archsimd.LoadUint8x16(src[x : x+16]).ExtendToUint16()
-		va := archsimd.LoadUint8x16(na[x : x+16]).ExtendToUint16()
-		vb := archsimd.LoadUint8x16(nb[x : x+16]).ExtendToUint16()
-
-		// cat=sign(v-na)+sign(v-vb) 展开为 4 个互斥掩码:
-		// -2=双小于,-1=一小于一相等,+1=一大于一相等,+2=双大于。
-		ltA, gtA, eqA := v.Less(va), v.Greater(va), v.Equal(va)
-		ltB, gtB, eqB := v.Less(vb), v.Greater(vb), v.Equal(vb)
-
-		out := v
-		out = v.AddSaturated(offs[0]).Merge(out, ltA.And(ltB))
-		out = v.AddSaturated(offs[1]).Merge(out, ltA.And(eqB).Or(eqA.And(ltB)))
-		out = v.SubSaturated(offs[2]).Merge(out, gtA.And(eqB).Or(eqA.And(gtB)))
-		out = v.SubSaturated(offs[3]).Merge(out, gtA.And(gtB))
-		out = out.Min(c255)
-
-		out.SaturateToUint8().Store(dst[x : x+16])
+	if x+16 <= m {
+		c255 := archsimd.BroadcastUint16x16(255)
+		offs := [4]archsimd.Uint16x16{
+			archsimd.BroadcastUint16x16(mag[0]), archsimd.BroadcastUint16x16(mag[1]),
+			archsimd.BroadcastUint16x16(mag[2]), archsimd.BroadcastUint16x16(mag[3]),
+		}
+		for ; x+16 <= m; x += 16 {
+			v := archsimd.LoadUint8x16(src[x : x+16]).ExtendToUint16()
+			va := archsimd.LoadUint8x16(na[x : x+16]).ExtendToUint16()
+			vb := archsimd.LoadUint8x16(nb[x : x+16]).ExtendToUint16()
+			ltA, gtA, eqA := v.Less(va), v.Greater(va), v.Equal(va)
+			ltB, gtB, eqB := v.Less(vb), v.Greater(vb), v.Equal(vb)
+			out := v
+			out = v.AddSaturated(offs[0]).Merge(out, ltA.And(ltB))
+			out = v.AddSaturated(offs[1]).Merge(out, ltA.And(eqB).Or(eqA.And(ltB)))
+			out = v.SubSaturated(offs[2]).Merge(out, gtA.And(eqB).Or(eqA.And(gtB)))
+			out = v.SubSaturated(offs[3]).Merge(out, gtA.And(gtB))
+			out = out.Min(c255)
+			out.SaturateToUint8().Store(dst[x : x+16])
+		}
 	}
-
 	if x < n {
 		end := min(n, len(dst), len(src), len(na), len(nb))
 		if x < end {
