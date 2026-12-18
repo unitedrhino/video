@@ -202,26 +202,41 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P, hasN
 
 	picW := int(d.s.picWidthInCtbs)
 
-	// 8.7.3 reads the picture as deblocking left it, so the rows that filter
-	// are copied first, with one row of margin for the classes reaching across.
-	lo, hi := len(d.sao), -1
-
-	for ctb := range d.sao {
-		if !d.saoEnabled(ctb, cIdx) {
-			continue
+	// 8.7.3 reads the picture as deblocking left it. Only active CTBs and a
+	// one-sample halo (Edge taps reach one sample) need an unfiltered source,
+	// so copy the expanded rectangles of active CTB runs instead of the whole
+	// plane; inactive CTB rows/segments are never read by any active block.
+	ctbRows := (h + ctbH - 1) / ctbH
+	anyActive := false
+	for cr := 0; cr < ctbRows; cr++ {
+		rowBase := cr * picW
+		runStart := -1
+		for cx := 0; cx <= picW; cx++ {
+			active := cx < picW && rowBase+cx < len(d.sao) && d.saoEnabled(rowBase+cx, cIdx)
+			if active {
+				if runStart < 0 {
+					runStart = cx
+				}
+				continue
+			}
+			if runStart < 0 {
+				continue
+			}
+			anyActive = true
+			sx := max(runStart*ctbW-1, 0)
+			ex := min(cx*ctbW+1, w)
+			sy := max(cr*ctbH-1, 0)
+			ey := min((cr+1)*ctbH+1, h)
+			for y := sy; y < ey; y++ {
+				base := y * stride
+				copy(src[base+sx:base+ex], plane[base+sx:base+ex])
+			}
+			runStart = -1
 		}
-
-		lo, hi = min(lo, ctb/picW), max(hi, ctb/picW)
 	}
-
-	if hi < 0 {
+	if !anyActive {
 		return nil
 	}
-
-	from := max(lo*ctbH-1, 0) * stride
-	to := min(min((hi+1)*ctbH+1, h)*stride, len(plane))
-
-	copy(src[from:to], plane[from:to])
 
 	// Every block reads the copy and writes only its own samples, so the
 	// blocks spread over the workers once the copy is in place.
