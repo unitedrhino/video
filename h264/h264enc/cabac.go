@@ -1,6 +1,9 @@
 package h264enc
 
-import "math/bits"
+import (
+	"math/bits"
+	"unsafe"
+)
 
 // 本文件实现独立的纯 Go H.264 CABAC 算术编码引擎(ITU-T H.264 9.3 节),
 // 供后续 CABAC 宏块编码接入。引擎只负责上下文状态与 CABAC 字节输出,
@@ -122,8 +125,10 @@ func (c *cabacEncoder) encodeDecision(ctx int, bit bool) {
 	// 索引取值论证:ctx∈[0,459] 由调用方约定保证(state 定长 460);
 	// st≤127、rng∈[2,511],st<<2|col 恒 <512。用 uint 掩码索引,
 	// 编译器可据此消除 panicBounds 检查。
-	st := uint8(c.state[ctx])
-	row := cabacDecisionRowFlat[uint32(st)<<2|uint32(c.rng>>6)&3]
+	// 调用方 ctx 恒位于 [0,459]；字节地址访问省去读写两次边界检查。
+	sp := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctx))
+	st := *sp
+	row := cabacDecisionRowFlat[(uint32(st)<<2|uint32(c.rng>>6)&3)&511]
 	lps := int(row & 0xff)
 	c.rng -= lps
 	// bin 与 MPS 不同取 LPS 子区间;转移列按 bin 值选择,与原
@@ -136,7 +141,7 @@ func (c *cabacEncoder) encodeDecision(ctx int, bit bool) {
 		c.low += c.rng
 		c.rng = lps
 	}
-	c.state[ctx] = uint8(row >> (8 + 8*b))
+	*sp = uint8(row >> (8 + 8*b))
 
 	// 内联 renorm:range 左移回 [256,511],low 与 queue 同步左移;
 	// rng>>3 恒 <64,cabacRenormShift 定长 64,掩码索引消除越界检查。
@@ -230,7 +235,7 @@ func (c *cabacEncoder) UEBypass(expBits int, val int) {
 	for i := ((k - 1) & 7) + 1; ; i = 8 {
 		k -= i
 		c.low <<= uint(i)
-		c.low += int(((x>>uint(k))&0xff)*uint32(c.rng))
+		c.low += int(((x >> uint(k)) & 0xff) * uint32(c.rng))
 		// renorm 之后 queue 必为负,先走延后路径;字节输出收敛到 emitByte。
 		q := c.queue + i
 		if q < 0 {
