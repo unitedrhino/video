@@ -129,23 +129,25 @@ func (c *cabacEncoder) encodeDecision(ctx int, bit bool) {
 	sp := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctx))
 	st := *sp
 	row := cabacDecisionRowFlat[(uint32(st)<<2|uint32(c.rng>>6)&3)&511]
-	lps := int(row & 0xff)
-	c.rng -= lps
-	// bin 与 MPS 不同取 LPS 子区间;转移列按 bin 值选择,与原
-	// cabacTransition[st][b] 语义逐位一致(表列已按 mps 位交换)。
+	// 在 row 装载延迟内并行准备 bin 位与 MPS 比较，减少后续依赖停顿。
 	var b uint32
 	if bit {
 		b = 1
 	}
+	lps := int(row & 0xff)
+	c.rng -= lps
+	// bin 与 MPS 不同取 LPS 子区间;转移列按 bin 值选择,与原
+	// cabacTransition[st][b] 语义逐位一致(表列已按 mps 位交换)。
 	if b != uint32(st&1) {
 		c.low += c.rng
 		c.rng = lps
 	}
+	// 提前装载重归一化打包表，避免状态字节写回阻塞该表读取调度。
+	pack := cabacRenormPack[c.rng&511]
 	*sp = uint8(row >> (8 + 8*b))
 
 	// 内联 renorm:range 左移回 [256,511],low 与 queue 同步左移;
 	// rng>>3 恒 <64,cabacRenormShift 定长 64,掩码索引消除越界检查。
-	pack := cabacRenormPack[c.rng&511]
 	shift := int(pack & 7)
 	c.rng = int(pack >> 3)
 	c.low <<= uint(shift)
@@ -156,7 +158,7 @@ func (c *cabacEncoder) encodeDecision(ctx int, bit bool) {
 		return
 	}
 	out := c.low >> uint(q+10)
-	c.low &= (1 << uint(q+10)) - 1
+	c.low &= cabacLowMask[(q+10)&31]
 	c.queue = q - 8
 	if out&0xff != 0xff {
 		// 非 0xFF 字节明确无挂起 carry,经内联展开的 emitByte 回写 carry
@@ -183,7 +185,7 @@ func (c *cabacEncoder) Bypass(bit bool) {
 		return
 	}
 	out := c.low >> uint(q+10)
-	c.low &= (1 << uint(q+10)) - 1
+	c.low &= cabacLowMask[(q+10)&31]
 	c.queue = q - 8
 	// 非快路径字节写出收敛到 emitByte;成本计满后由编译器保持外呼。
 	c.emitByte(out)
@@ -247,7 +249,7 @@ func (c *cabacEncoder) UEBypass(expBits int, val int) {
 			continue
 		}
 		out := c.low >> uint(q+10)
-		c.low &= (1 << uint(q+10)) - 1
+		c.low &= cabacLowMask[(q+10)&31]
 		c.queue = q - 8
 		c.emitByte(out)
 		if k <= 0 {

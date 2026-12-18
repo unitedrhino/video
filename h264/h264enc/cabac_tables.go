@@ -195,6 +195,15 @@ var cabacRenormPack = func() [512]uint32 {
 	return t
 }()
 
+// cabacLowMask 保存各低位位宽的掩码 (1<<s)-1，替代输出字节时的变长移位。
+var cabacLowMask = func() [32]int {
+	var t [32]int
+	for s := 1; s < len(t); s++ {
+		t[s] = 1<<uint(s) - 1
+	}
+	return t
+}()
+
 var cabacDecisionRow [128][4]uint32
 
 // cabacDecisionRowFlat 是同一合并决策表的一维平铺副本,按 st*4+col 索引。
