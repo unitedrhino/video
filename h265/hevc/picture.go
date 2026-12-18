@@ -90,6 +90,8 @@ func (p *Picture) release() {
 		col: p.Col,
 		y:   p.Y, cb: p.Cb, cr: p.Cr,
 		y16: p.Y16, cb16: p.Cb16, cr16: p.Cr16,
+		// 完整帧写满全部可见像素；损坏帧可能留有未写区域，复用前必须清零。
+		dirty: p.Corrupt,
 	}
 
 	pool := p.pool
@@ -109,6 +111,7 @@ type picBufs struct {
 	col             []colMotion
 	y, cb, cr       []uint8
 	y16, cb16, cr16 []uint16
+	dirty           bool // 上一幅使用该缓冲的图片损坏或未完整写满，复用前必须清零。
 }
 
 // picGeom is everything that fixes a picture's buffer sizes, so a recycled one
@@ -223,20 +226,21 @@ func newPicture(pool *picPool, s *sps) *Picture {
 		deep:   max(s.bitDepthLuma, s.bitDepthChroma) > 8,
 	}
 
-	// A recycled picture keeps only its buffers; everything derived from the
-	// sequence has already been filled in above, and the samples are zeroed so
-	// a reused one is indistinguishable from a fresh one.
+	// 复用图片保留缓冲；完整解码已覆盖全部像素，只有损坏图片复用时才清零。
 	if r, ok := pool.get(g); ok {
 		p.Col, p.Y, p.Cb, p.Cr = r.col, r.y, r.cb, r.cr
 		p.Y16, p.Cb16, p.Cr16 = r.y16, r.cb16, r.cr16
 
+		// 运动信息每次仍需复位；像素仅在上一幅损坏时清零，完整帧预测/重建覆盖全平面。
 		clear(p.Col)
-		clear(p.Y)
-		clear(p.Cb)
-		clear(p.Cr)
-		clear(p.Y16)
-		clear(p.Cb16)
-		clear(p.Cr16)
+		if r.dirty {
+			clear(p.Y)
+			clear(p.Cb)
+			clear(p.Cr)
+			clear(p.Y16)
+			clear(p.Cb16)
+			clear(p.Cr16)
+		}
 
 		p.pool, p.refs = pool, 1
 
