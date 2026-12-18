@@ -63,6 +63,14 @@ CGO_ENABLED=0 go run ./examples/transcode < h265/hevc/testdata/realworld_720p.h2
 echo "$out/sample.h264"
 ```
 
+**Did the last frame make it through?** The test pattern has 10 frames numbered 0 through 9 in the top left corner. With the example settings, one `Feed` call takes the entire clip and returns 9 frames. At end of stream, `Flush` returns the last frame. The number of buffered frames varies by stream. After writing both batches, use a decoder that supports H.264 Main or run this optional `ffprobe` check. Expect `h264,Main,1280,720,10`.
+
+```bash
+ffprobe -v error -select_streams v:0 -count_frames \
+  -show_entries stream=codec_name,profile,width,height,nb_read_frames \
+  -of csv=p=0 "$out/sample.h264"
+```
+
 ### HEVC decode and encode
 
 ```go

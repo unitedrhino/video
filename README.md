@@ -63,6 +63,14 @@ CGO_ENABLED=0 go run ./examples/transcode < h265/hevc/testdata/realworld_720p.h2
 echo "$out/sample.h264"
 ```
 
+**怎样确认最后一帧也转出来了？** 这段测试图有 10 帧，左上角的帧号从 0 到 9。按上面示例的设置，`Feed` 一次读入整段，先返回 9 帧，流结束时 `Flush` 再返回 1 帧。其他码流的尾帧数量可能不同。写出两批结果后，用支持 H.264 Main 的解码器查看，或用可选的 `ffprobe` 核对。下面的命令应输出 `h264,Main,1280,720,10`。
+
+```bash
+ffprobe -v error -select_streams v:0 -count_frames \
+  -show_entries stream=codec_name,profile,width,height,nb_read_frames \
+  -of csv=p=0 "$out/sample.h264"
+```
+
 ### H.265 解码与编码
 
 ```go
