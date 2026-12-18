@@ -8,7 +8,8 @@
 
 // func sadBlockAsm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) (ret int)
 // 宽度恒 16(调用方保证),每行一次 16 字节加载,PSADBW 累加。
-TEXT ·sadBlockAsm(SB), NOSPLIT, $0-48
+// 历史入口现名 sadBlockSSE2Asm,作为无 AVX 主机与矮块的基线路径。
+TEXT ·sadBlockSSE2Asm(SB), NOSPLIT, $0-48
 	MOVQ a+0(FP), SI
 	MOVQ aStride+8(FP), DX
 	MOVQ b+16(FP), DI
@@ -32,6 +33,53 @@ loop:
 	MOVQ AX, ret+40(FP)
 	RET
 
+// func sadBlockH16Asm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) (ret int)
+// 宽 16 的 AVX(VEX)双行展开:奇偶行分别累加进独立 64 位双 lane 累加器,
+// 规避 16 位合并的溢出管理;PSADBW 每 lane ≤ 2040,32 行内不溢出,
+// 结果与逐行 SSE2 版完全一致。奇数尾行由 sad16_tail 处理。
+TEXT ·sadBlockH16Asm(SB), NOSPLIT, $0-48
+	MOVQ a+0(FP), SI
+	MOVQ aStride+8(FP), DX
+	MOVQ b+16(FP), DI
+	MOVQ bStride+24(FP), CX
+	MOVQ h+32(FP), R9
+	PXOR X0, X0                       // 偶数行累加器(双 lane)
+	PXOR X7, X7                       // 奇数行累加器(双 lane)
+	CMPQ R9, $2
+	JB sad16_tail
+	MOVQ R9, R10
+	SHRQ $1, R10                      // 完整双行组数
+sad16_pair:
+	MOVOU (SI), X1
+	MOVOU (DI), X2
+	PSADBW X2, X1
+	PADDQ X1, X0
+	MOVOU (SI)(DX*1), X3
+	MOVOU (DI)(CX*1), X4
+	PSADBW X4, X3
+	PADDQ X3, X7
+	ADDQ DX, SI
+	ADDQ DX, SI
+	ADDQ CX, DI
+	ADDQ CX, DI
+	DECQ R10
+	JNZ sad16_pair
+	PADDQ X7, X0
+	ANDQ $1, R9
+	JZ sad16_done
+sad16_tail:
+	MOVOU (SI), X1
+	MOVOU (DI), X2
+	PSADBW X2, X1
+	PADDQ X1, X0
+sad16_done:
+	MOVQ X0, AX
+	PUNPCKHQDQ X0, X0
+	MOVQ X0, CX
+	ADDQ CX, AX
+	MOVQ AX, ret+40(FP)
+	RET
+
 // func sadBlock8Asm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) (ret int)
 // 每行加载 8 字节，PSADBW 累加无符号字节绝对差。
 TEXT ·sadBlock8Asm(SB), NOSPLIT, $0-48
@@ -50,6 +98,47 @@ sad8_loop:
 	ADDQ CX, DI
 	DECQ R9
 	JNZ sad8_loop
+	MOVQ X0, ret+40(FP)
+	RET
+
+// func sadBlock8HAsm(a *uint8, aStride uintptr, b *uint8, bStride uintptr, h int) (ret int)
+// 宽 8 的 AVX 双行展开,语义同 sadBlockH16Asm(双累加器方案)。
+TEXT ·sadBlock8HAsm(SB), NOSPLIT, $0-48
+	MOVQ a+0(FP), SI
+	MOVQ aStride+8(FP), DX
+	MOVQ b+16(FP), DI
+	MOVQ bStride+24(FP), CX
+	MOVQ h+32(FP), R9
+	PXOR X0, X0
+	PXOR X7, X7
+	CMPQ R9, $2
+	JB sad8_tail
+	MOVQ R9, R10
+	SHRQ $1, R10
+sad8_pair:
+	MOVQ (SI), X1
+	MOVQ (DI), X2
+	PSADBW X2, X1
+	PADDQ X1, X0
+	MOVQ (SI)(DX*1), X3
+	MOVQ (DI)(CX*1), X4
+	PSADBW X4, X3
+	PADDQ X3, X7
+	ADDQ DX, SI
+	ADDQ DX, SI
+	ADDQ CX, DI
+	ADDQ CX, DI
+	DECQ R10
+	JNZ sad8_pair
+	PADDQ X7, X0
+	ANDQ $1, R9
+	JZ sad8_done
+sad8_tail:
+	MOVQ (SI), X1
+	MOVQ (DI), X2
+	PSADBW X2, X1
+	PADDQ X1, X0
+sad8_done:
 	MOVQ X0, ret+40(FP)
 	RET
 

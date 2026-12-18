@@ -1,5 +1,7 @@
 package h264enc
 
+import "unsafe"
+
 // pixel.go 像素原语:整块拷贝、SAD、参考帧边界扩展、1/2 与 1/4 像素插值。
 // 对应 minih264e.h 的 PLAIN_C 像素函数段(C 6509-6793)、copy_8x8_s(C 7572-7586)
 // 与 pix_copy_*(C 8325-8385)。
@@ -187,7 +189,17 @@ func qpelAverageWhAlign(src0 []uint8, src1 []uint8, dst []uint8, wh Point) {
 		a := src0[y*16 : y*16+w]
 		b := src1[y*16 : y*16+w]
 		d := dst[y*16 : y*16+w]
-		for x := range d {
+		// SWAR:一次 8 字节并行做 (a+b+1)>>1。h = (a^b)&0x01 为逐字节
+		// 进位低位,与逐字节加法平均值完全一致(PSAVGBBR 语义)。
+		x := 0
+		for ; x+8 <= w; x += 8 {
+			av := *(*uint64)(unsafe.Pointer(&a[x]))
+			bv := *(*uint64)(unsafe.Pointer(&b[x]))
+			hb := (av ^ bv) & 0x0101010101010101 // 逐字节低位进位
+			r := (av&^hb)>>1 + (bv&^hb)>>1 + hb
+			*(*uint64)(unsafe.Pointer(&d[x])) = r
+		}
+		for ; x < w; x++ {
 			d[x] = uint8((int(a[x]) + int(b[x]) + 1) >> 1)
 		}
 	}
