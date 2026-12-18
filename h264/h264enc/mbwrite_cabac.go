@@ -4,6 +4,8 @@ package h264enc
 // 文件复用 mbWrite 已完成的变换量化、重建和邻块缓存，只替换熵编码写出部分。
 // 首期使用固定邻接上下文压缩实现范围，残差 significant/last/level 上下文按标准编码。
 
+import "unsafe"
+
 // cabacMBState 保存 CABAC 模式决策所需的左邻/上邻宏块语法状态。
 type cabacMBState struct {
 	valid      bool      // 是否与当前 slice 相邻
@@ -562,37 +564,224 @@ func cabacStoreMB(enc *encoderT, state cabacMBState) {
 // count 取 16/15/4,分别对应 Y 4x4 全块、Y AC(排除直流)与 2x2 色度直流;
 // 其余 count 按标准回退到 16 系数扫描(与原 cabacCoeffAt 的 default 一致)。
 func cabacResidualBlock(cb *cabacEncoder, quant []int16, count, cbfBase, sigBase, lastBase, levelBase int, nza, nzb uint8) int {
-	var sigMask uint16      // 扫描序显著位掩码:bit i=1 表示第 i 个扫描位非零
-	var coeffs [16]int16    // 扫描序非零系数,供 level 阶段逆序写出
-	coeffCount := 0         // 非零系数个数,即 coded_block_flag 的判定值
-	last := 0               // 最后一个非零系数的扫描位置
+	var sigMask uint16   // 扫描序显著位掩码:bit i=1 表示第 i 个扫描位非零
+	var coeffs [16]int16 // 扫描序非零系数,供 level 阶段逆序写出
+	coeffCount := 0      // 非零系数个数,即 coded_block_flag 的判定值
+	last := 0            // 最后一个非零系数的扫描位置
+	q := (*[16]int16)(unsafe.Pointer(unsafe.SliceData(quant)))
 	switch count {
 	case 4:
-		for i := 0; i < 4; i++ {
-			if v := quant[i]; v != 0 {
-				sigMask |= 1 << uint(i)
-				coeffs[coeffCount] = v
-				coeffCount++
-				last = i
-			}
+		if v := q[0]; v != 0 {
+			sigMask |= 1
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 0
+		}
+		if v := q[1]; v != 0 {
+			sigMask |= 2
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 1
+		}
+		if v := q[2]; v != 0 {
+			sigMask |= 4
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 2
+		}
+		if v := q[3]; v != 0 {
+			sigMask |= 8
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 3
 		}
 	case 15:
-		for i := 0; i < 15; i++ {
-			if v := quant[cabacScanLuma15[i]]; v != 0 {
-				sigMask |= 1 << uint(i)
-				coeffs[coeffCount] = v
-				coeffCount++
-				last = i
-			}
+		if v := q[4]; v != 0 {
+			sigMask |= 1
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 0
+		}
+		if v := q[1]; v != 0 {
+			sigMask |= 2
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 1
+		}
+		if v := q[2]; v != 0 {
+			sigMask |= 4
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 2
+		}
+		if v := q[5]; v != 0 {
+			sigMask |= 8
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 3
+		}
+		if v := q[8]; v != 0 {
+			sigMask |= 16
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 4
+		}
+		if v := q[12]; v != 0 {
+			sigMask |= 32
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 5
+		}
+		if v := q[9]; v != 0 {
+			sigMask |= 64
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 6
+		}
+		if v := q[6]; v != 0 {
+			sigMask |= 128
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 7
+		}
+		if v := q[3]; v != 0 {
+			sigMask |= 256
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 8
+		}
+		if v := q[7]; v != 0 {
+			sigMask |= 512
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 9
+		}
+		if v := q[10]; v != 0 {
+			sigMask |= 1024
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 10
+		}
+		if v := q[13]; v != 0 {
+			sigMask |= 2048
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 11
+		}
+		if v := q[14]; v != 0 {
+			sigMask |= 4096
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 12
+		}
+		if v := q[11]; v != 0 {
+			sigMask |= 8192
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 13
+		}
+		if v := q[15]; v != 0 {
+			sigMask |= 16384
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 14
 		}
 	default:
-		for i := 0; i < 16; i++ {
-			if v := quant[cabacScanLuma16[i]]; v != 0 {
-				sigMask |= 1 << uint(i)
-				coeffs[coeffCount] = v
-				coeffCount++
-				last = i
-			}
+		if v := q[0]; v != 0 {
+			sigMask |= 1
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 0
+		}
+		if v := q[4]; v != 0 {
+			sigMask |= 2
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 1
+		}
+		if v := q[1]; v != 0 {
+			sigMask |= 4
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 2
+		}
+		if v := q[2]; v != 0 {
+			sigMask |= 8
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 3
+		}
+		if v := q[5]; v != 0 {
+			sigMask |= 16
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 4
+		}
+		if v := q[8]; v != 0 {
+			sigMask |= 32
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 5
+		}
+		if v := q[12]; v != 0 {
+			sigMask |= 64
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 6
+		}
+		if v := q[9]; v != 0 {
+			sigMask |= 128
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 7
+		}
+		if v := q[6]; v != 0 {
+			sigMask |= 256
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 8
+		}
+		if v := q[3]; v != 0 {
+			sigMask |= 512
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 9
+		}
+		if v := q[7]; v != 0 {
+			sigMask |= 1024
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 10
+		}
+		if v := q[10]; v != 0 {
+			sigMask |= 2048
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 11
+		}
+		if v := q[13]; v != 0 {
+			sigMask |= 4096
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 12
+		}
+		if v := q[14]; v != 0 {
+			sigMask |= 8192
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 13
+		}
+		if v := q[11]; v != 0 {
+			sigMask |= 16384
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 14
+		}
+		if v := q[15]; v != 0 {
+			sigMask |= 32768
+			coeffs[coeffCount] = v
+			coeffCount++
+			last = 15
 		}
 	}
 	ctx := cbfBase + 2*boolInt(nzb != 0) + boolInt(nza != 0)
