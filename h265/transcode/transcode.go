@@ -60,10 +60,14 @@ type Options struct {
 	PreferSkip bool
 	// SkipSAD 在 PreferSkip 下同时限制最大与总 SAD，用于24–30fps源的画质/CPU平衡档。
 	SkipSAD bool
-	// Deblock 显式启用去块滤波。零值跟随 EncodeSpeed（8/10 默认关闭去块）；
-	// true 解耦速度档与去块，速度档 8 保留 1/4 像素细化的同时启用去块滤波，
-	// 以少量 CPU 换取重建参考帧质量与码率效率。
-	Deblock bool
+	// DisableDeblock 关闭 H.264 环路去块滤波，恢复速度档 8/10 的历史行为。
+	// 零值(v0.3.0 起)在所有速度档启用去块，修复标准时序后以小幅 CPU 换取
+	// 重建参考帧质量与码率效率；仅需逐字节复现旧行为时置 true。
+	DisableDeblock bool
+	// DisablePFrameQPMix 关闭 P 帧量化混合，固定所有 P 帧使用 QPInter。
+	// 零值在 CABAC 且 QPInter 高于 QP 时，每 4 个 P 帧的首帧使用 QPInter-1，
+	// 以约 1~2% 码率增量换取更接近 FFmpeg 同码率的 Y-PSNR。
+	DisablePFrameQPMix bool
 	// SliceCount 固定行 slice 数；0 保持默认单 slice，2/4 启用并行 slice。
 	SliceCount int
 
@@ -141,6 +145,7 @@ type Transcoder struct {
 	decInited     bool
 	enc           *h264enc.Encoder
 	encodedFrames int  // 已成功编码帧数，用于按 GOP 选择 I/P 帧量化参数。
+	encodedP      int  // 已成功编码的 P 帧数，用于确定性 P 帧量化混合。
 	fullRange     bool // 首帧源 YUV 是否为全范围，预分配编码器在首帧前据此补齐 VUI。
 	// 要转换布局或位深的帧使用自有双缓冲，允许归一化下一帧时编码上一帧。
 	buffers [2]yuvFrame
@@ -557,8 +562,13 @@ func untagAccessUnits(tagged []TaggedAU) [][]byte {
 // encodeFrame 只读使用输入平面，以编码器自有缓冲保存重建帧。
 func (t *Transcoder) encodeFrame(f yuvFrame, w, h int) ([]byte, error) {
 	qp := t.opts.QP
+	isP := false
 	if t.encodedFrames > 0 && (t.opts.GOP <= 0 || t.encodedFrames%t.opts.GOP != 0) {
+		isP = true
 		qp = t.opts.QPInter
+		if !t.opts.DisablePFrameQPMix && t.opts.QPInter > t.opts.QP && t.opts.QPInter > 10 && t.encodedP%4 == 0 {
+			qp = t.opts.QPInter - 1
+		}
 	}
 	au, err := t.enc.EncodeFrame(h264enc.RunParam{
 		QPMin:       qp,
@@ -566,8 +576,8 @@ func (t *Transcoder) encodeFrame(f yuvFrame, w, h int) ([]byte, error) {
 		EncodeSpeed: t.opts.EncodeSpeed,
 		PreferSkip:  t.opts.PreferSkip,
 		SkipSAD:     t.opts.SkipSAD,
-		Deblock:     t.opts.Deblock, // 解耦开关:开启后速度档 8 保留 1/4 像素并启用去块
-		FrameType:   0,              // 按 GOP 规则
+		Deblock:     !t.opts.DisableDeblock,
+		FrameType:   0, // 按 GOP 规则
 	}, h264enc.IoYuv{
 		Yuv:    [3][]byte{f.y, f.u, f.v},
 		Stride: [3]int{w, w / 2, w / 2},
@@ -578,6 +588,9 @@ func (t *Transcoder) encodeFrame(f yuvFrame, w, h int) ([]byte, error) {
 	// h264enc 的返回切片与其内部输出缓冲共享,下次编码即被覆写,
 	// 必须拷贝出独立副本(与 C 的 coded_data 指针语义一致)。
 	t.encodedFrames++
+	if isP {
+		t.encodedP++
+	}
 	return append([]byte(nil), au...), nil
 }
 
