@@ -37,10 +37,18 @@ const subpelStaticSADThreshold = 256
 // (C mv.u32 &= 0x000030003,即 x/y 各保留 2bit)。
 // ref 须为含边距 guard 的完整参考平面切片,以支持滤波窗口的负向邻读
 // (pixel.go qpelInterpolateLuma 按 buf+off 接口访问)。
+// 专项热点优化:整数 MV(x/y 低 2 位均为 0,skip/16x16 搜索主路径最高频)
+// 时插值退化为按步距整块拷贝,此处直接 copyWh 返回,不再经过 qpelInterpolateLuma
+// 的相位位图与栈 scratch 声明路径(编译器无法跨函数消除该开销)。
+// 分数 MV 仍走原 qpelInterpolateLuma,数值与原实现逐位一致。
 func interpolateLuma(ref []uint8, refOff int, stride int, mv Point, wh Point, dst []uint8) {
 	off := refOff + (int(mv.Y)>>2)*stride + (int(mv.X) >> 2)
 	mv.X &= 3
 	mv.Y &= 3
+	if mv.X|mv.Y == 0 {
+		copyWh(ref[off:], stride, dst, int(wh.X), int(wh.Y))
+		return
+	}
 	qpelInterpolateLuma(ref, off, stride, dst, wh, mv)
 }
 
@@ -119,30 +127,26 @@ func interpolateChroma(enc *encoderT, mv Point) {
 // meMvCost 计算 MV 相对预测器的码率代价(拉格朗日加权)。
 // 对应 C me_mv_cost(行 9749-9753):deltas 的 SE golomb 位数 × g_lambda_mv_q4 >> 4。
 // 热路径内联优化:bitsizeUe 的 clz 循环以 bits.Len32 等价替换(值非零时
-// 32-clz32(v) 即位长,v+1==0 的回绕行为也一致),消除每候选点的循环调用。
+// 32-clz32(v) 即位长,v+1==0 的回绕行为也一致),消除每候选点的循环调用;
+// 表达式收敛后语句数压进编译器内联预算(原 3 临时变量版 cost 86 超预算),
+// 菱形搜索/候选评估每宏块数十次的调用帧得以消除。数值与原版逐位一致。
 func meMvCost(mv Point, mvPred Point, qp int) int {
-	dx := int(mv.X) - int(mvPred.X)
-	dy := int(mv.Y) - int(mvPred.Y)
-	svx := int32(2*int32(dx) - 1)
-	svy := int32(2*int32(dy) - 1)
+	svx := int32(2*(int32(mv.X)-int32(mvPred.X)) - 1)
+	svy := int32(2*(int32(mv.Y)-int32(mvPred.Y)) - 1)
 	svx ^= svx >> 31
 	svy ^= svy >> 31
-	nb := 2*bits.Len32(uint32(svx+1)) - 1 + 2*bits.Len32(uint32(svy+1)) - 1
-	return nb * int(lambdaMvQ4[qp]) >> 4
+	return (2*bits.Len32(uint32(svx)+1) + 2*bits.Len32(uint32(svy)+1) - 2) * int(lambdaMvQ4[qp]) >> 4
 }
 
 // meMvCandCost 计算 MV 候选点的代价。
 // 对应 C 宏 me_mv_cand_cost(行 9758),当前与 me_mv_cost 同一实现。
-// 直接内联同一表达式,避免多一层调用帧。
+// 表达式与 meMvCost 相同,同样收敛以压进内联预算;数值与原版逐位一致。
 func meMvCandCost(mv Point, mvPred Point, qp int) int {
-	dx := int(mv.X) - int(mvPred.X)
-	dy := int(mv.Y) - int(mvPred.Y)
-	svx := int32(2*int32(dx) - 1)
-	svy := int32(2*int32(dy) - 1)
+	svx := int32(2*(int32(mv.X)-int32(mvPred.X)) - 1)
+	svy := int32(2*(int32(mv.Y)-int32(mvPred.Y)) - 1)
 	svx ^= svx >> 31
 	svy ^= svy >> 31
-	nb := 2*bits.Len32(uint32(svx+1)) - 1 + 2*bits.Len32(uint32(svy+1)) - 1
-	return nb * int(lambdaMvQ4[qp]) >> 4
+	return (2*bits.Len32(uint32(svx)+1) + 2*bits.Len32(uint32(svy)+1) - 2) * int(lambdaMvQ4[qp]) >> 4
 }
 
 // meSearchDiamond 小菱形整像素搜索 + 可选 1/4 像素细化,返回最优 SAD 代价。
@@ -641,7 +645,7 @@ func interChooseMode(enc *encoderT, inp []uint8, inpStride int, cropped bool) (s
 		} else {
 			interpolateLuma(refYuv, refOrigin, refStride, mvSkipA, Point{X: 16, Y: 16}, enc.ptest)
 		}
-		sadSkip = skipLumaSAD(inp, inpStride, prediction, predStride, &candSad4[0])
+		sadSkip = skipLumaSADDirect(inp, inpStride, prediction, predStride, &candSad4[0])
 
 		// 低 CPU 档接受更大的预测误差，减少搜索和残差编码。
 		threshold := int(skipThrInter[enc.rc.qp])
@@ -683,8 +687,7 @@ func interChooseMode(enc *encoderT, inp []uint8, inpStride int, cropped bool) (s
 					inpStride = 8
 				}
 
-				sadUv := sadMbUnlaignWh(pixMbUv, inpStride, pred, Point{X: 8, Y: 8})
-				if sadUv >= threshold {
+				if sadUv := sad8Fixed(pixMbUv, inpStride, pred, 16, 8); sadUv >= threshold {
 					break
 				}
 			}
@@ -751,7 +754,7 @@ func interChooseMode(enc *encoderT, inp []uint8, inpStride int, cropped bool) (s
 				sad = sadMbUnlaign8x8(refYuv[refOrigin+off:], refStride, enc.scratch.mbPixInp[:], sad4)
 				mbInterPartition(sad4[:], preferedModes[:])
 			} else {
-				sad = sadBlock(refYuv[refOrigin+off:], refStride, enc.scratch.mbPixInp[:], 16, 16, 16)
+				sad = sad16Fixed(refYuv[refOrigin+off:], refStride, enc.scratch.mbPixInp[:], 16, 16)
 			}
 
 			if sad+mvCandCost < sadBest+mvCandCostBest {
@@ -806,7 +809,14 @@ func interChooseMode(enc *encoderT, inp []uint8, inpStride int, cropped bool) (s
 				mvabs := mbAbsMv(enc, mvBest)
 				meMvSetRange(&mvabs, &rng, &enc.frame.mvLimit, enc.mb.y*16*4+int(part.Y)*4)
 
-				mvPred = meMvMedianpredictorGet(enc, part, wh)
+				// mbType 0 首子块即 16x16 整块:其中值预测器与入口处算好的
+				// mvPred16x16(interMvMedian16x16 特化)完全一致——从入口到
+				// 此处没有任何 mvPred/avail 写入,直接复用省一次完整计算。
+				if mbType == 0 && part.X == 0 && part.Y == 0 {
+					mvPred = mvPred16x16
+				} else {
+					mvPred = meMvMedianpredictorGet(enc, part, wh)
+				}
 
 				if mbType != 0 {
 					mvabs = mvRoundQpel(mbAbsMv(enc, mvPred))
@@ -899,12 +909,16 @@ func interChooseMode(enc *encoderT, inp []uint8, inpStride int, cropped bool) (s
 
 // integerChromaSkipReference 对整色度像素的U/V参考块直接计算SAD，返回通过阈值的两平面原始偏移。
 // 仅完整非裁剪宏块调用；参考行距与输入行距各自保留。
+// 热点直调:色度块宽恒为 8、高恒为 8,不再经 sadBlock 的宽高分派包装,
+// 直接调用 sadBlock8Asm(纯 Go 兜底由 sad_scalar.go 同名函数保证一致);
+// 首平面超阈值即提前返回,与原顺序一致。
 func integerChromaSkipReference(enc *encoderT, mv Point, threshold int) ([2]int, bool) {
 	var offsets [2]int
 	for uv := 1; uv <= 2; uv++ {
 		stride := enc.ref.Stride[uv]
 		off := planeOrigin(&enc.ref, uv) + (int(mv.Y)>>3)*stride + (int(mv.X) >> 3)
-		if sadBlock(mbInputChroma(enc, uv), enc.inp.Stride[uv], enc.ref.Yuv[uv][off:], stride, 8, 8) >= threshold {
+		if sadBlock8Asm(&mbInputChroma(enc, uv)[0], uintptr(enc.inp.Stride[uv]),
+			&enc.ref.Yuv[uv][off], uintptr(stride), 8) >= threshold {
 			return offsets, false
 		}
 		offsets[uv-1] = off

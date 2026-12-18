@@ -263,8 +263,23 @@ func qpelInterpolateLuma(buf []uint8, off, srcStride int, dst []uint8, wh Point,
 	}
 }
 
+// sad16Fixed 计算宽 16、高 h 的两块 SAD(b 侧行宽由调用方传入,参考块常用 16)。
+// 供已知宽度的 ME 热点直调:函数体保持可内联,调用点经内联后直达
+// sadBlockAsm(amd64/arm64 汇编内核),消除 sadBlock 通用包装的调用帧
+// 与宽高分支;数值与 sadBlock(w=16) 完全一致。
+func sad16Fixed(a []uint8, aStride int, b []uint8, bStride int, h int) int {
+	return sadBlockAsm(&a[0], uintptr(aStride), &b[0], uintptr(bStride), h)
+}
+
+// sad8Fixed 计算宽 8、高 h 的两块 SAD,语义同 sad16Fixed(直调 sadBlock8Asm)。
+func sad8Fixed(a []uint8, aStride int, b []uint8, bStride int, h int) int {
+	return sadBlock8Asm(&a[0], uintptr(aStride), &b[0], uintptr(bStride), h)
+}
+
 // sadBlock 计算 w×h 块的绝对差和(SAD),b 侧行宽由调用方传入(参考块常用 16)。
 // 对应 C sad_block(行 6707-6721)。
+// 热点提示:已知宽度为 8/16 的调用点应改用 sad16Fixed/sad8Fixed,
+// 使内联后直达汇编内核;本函数保留任意宽度的通用入口。
 func sadBlock(a []uint8, aStride int, b []uint8, bStride int, w, h int) int {
 	// amd64/arm64 下 8/16 宽度的运动估计 SAD 走架构专用汇编，其余情况保持纯 Go 计算。
 	if w == 16 {
@@ -322,19 +337,26 @@ func absDiff(x, y uint8) int {
 // sadMbUnlaign8x8 按宏块 4 个 8×8 子块分别计算 SAD(便于 P8x8 判决),
 // b 行宽固定 16;sad 出参为 4 个子块结果,返回值为总和。
 // 对应 C h264e_sad_mb_unlaign_8x8(行 6723-6732)。
+// 子块宽度恒为 8:直调可内联的 sad8Fixed,消除通用 sadBlock 的分派层。
 func sadMbUnlaign8x8(a []uint8, aStride int, b []uint8, sad *[4]int) int {
-	sad[0] = sadBlock(a, aStride, b, 16, 8, 8)
-	sad[1] = sadBlock(a[8:], aStride, b[8:], 16, 8, 8)
+	sad[0] = sad8Fixed(a, aStride, b, 16, 8)
+	sad[1] = sad8Fixed(a[8:], aStride, b[8:], 16, 8)
 	a = a[8*aStride:]
 	b = b[8*16:]
-	sad[2] = sadBlock(a, aStride, b, 16, 8, 8)
-	sad[3] = sadBlock(a[8:], aStride, b[8:], 16, 8, 8)
+	sad[2] = sad8Fixed(a, aStride, b, 16, 8)
+	sad[3] = sad8Fixed(a[8:], aStride, b[8:], 16, 8)
 	return sad[0] + sad[1] + sad[2] + sad[3]
 }
 
 // sadMbUnlaignWh 按给定宽高计算 SAD,b 行宽固定 16。
 // 对应 C h264e_sad_mb_unlaign_wh(行 6734-6737)。
+// 保持可内联(ME 菱形搜索每候选 1 次的热点):内联后按宽度直达
+// sad16Fixed/sad8Fixed(汇编内核直调)或通用 sadBlock。
+// 数值与原实现逐位一致。
 func sadMbUnlaignWh(a []uint8, aStride int, b []uint8, wh Point) int {
+	if wh.X == 16 {
+		return sad16Fixed(a, aStride, b, 16, int(wh.Y))
+	}
 	return sadBlock(a, aStride, b, 16, int(wh.X), int(wh.Y))
 }
 

@@ -33,3 +33,18 @@ func skipLumaSADAsmAvx(a, b *uint8, aStride, bStride uintptr, sad *[4]int) {
 	}
 	skipLumaSADAsm(a, b, aStride, bStride, sad)
 }
+
+// skipLumaSADDirect 在两块各含 ≥16 行、每行 ≥16 像素且行距 ≥16 的缓冲上
+// 计算四象限 SAD(ME 内部调用点为 16x16 宏块,布局由本包静态保证)。
+// 与通用包装 skipLumaSAD 的差别仅在省去逐次标量 guard:ME 的输入/参考
+// 缓冲按宏块对齐分配,guard 恒成立;结果与 skipLumaSAD 完全一致。
+// 输出顺序为左上、右上、左下、右下;返回四象限总和。
+// 函数体保持可内联(ME 每宏块 1 次的热点),AVX 分派就地展开。
+func skipLumaSADDirect(a []uint8, aStride int, b []uint8, bStride int, sad *[4]int) int {
+	if avxSadPath {
+		skipLumaSADQuadAsm(&a[0], &b[0], uintptr(aStride), uintptr(bStride), sad)
+	} else {
+		skipLumaSADAsm(&a[0], &b[0], uintptr(aStride), uintptr(bStride), sad)
+	}
+	return int(sad[0]) + int(sad[1]) + int(sad[2]) + int(sad[3])
+}
