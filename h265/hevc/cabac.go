@@ -242,11 +242,26 @@ func (c *cabac) decodeBypass() uint32 {
 
 func (c *cabac) decodeBypassBits(n int) uint32 {
 	var v uint32
-
-	for range n {
-		v = v<<1 | c.decodeBypass()
+	if n <= 0 {
+		return 0
 	}
-
+	// 旁路位不改变 rng；low 在循环内驻留局部变量，仅在跨窗口重填时经
+	// c.low 交给 refill，避免每位移位都读写结构体。
+	low, r := c.low, c.rng<<(cabacBits+1)
+	for range n {
+		low <<= 1
+		if low&cabacMask == 0 {
+			c.low = low
+			c.refill()
+			low = c.low
+		}
+		v <<= 1
+		if low >= r {
+			low -= r
+			v |= 1
+		}
+	}
+	c.low = low
 	return v
 }
 

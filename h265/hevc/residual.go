@@ -71,8 +71,22 @@ func (c *cabac) coeffAbsLevelRemaining(rice, rng int) int32 {
 	}
 
 	prefix := 0
-	for prefix < limit && c.decodeBypass() != 0 {
-		prefix++
+	if limit > 0 {
+		low, r := c.low, c.rng<<(cabacBits+1)
+		for prefix < limit {
+			low <<= 1
+			if low&cabacMask == 0 {
+				c.low = low
+				c.refill()
+				low = c.low
+			}
+			if low < r {
+				break
+			}
+			low -= r
+			prefix++
+		}
+		c.low = low
 	}
 
 	if prefix < 3 {
@@ -491,15 +505,28 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 	// 落在最高位；读取端按 popcount 对齐取位，与旧数组的按 k 索引等价。
 	var signBits uint16
 
-	for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
-		k := 15 - bits.TrailingZeros16(r)
+	if sigBits != 0 {
+		low, rngBits := c.low, c.rng<<(cabacBits+1)
+		for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
+			k := 15 - bits.TrailingZeros16(r)
 
-		sign := uint16(0)
-		if !(p.signDataHidingEnabled && signHidden && k == firstSig) {
-			sign = uint16(c.decodeBypass())
+			sign := uint16(0)
+			if !(p.signDataHidingEnabled && signHidden && k == firstSig) {
+				low <<= 1
+				if low&cabacMask == 0 {
+					c.low = low
+					c.refill()
+					low = c.low
+				}
+				if low >= rngBits {
+					low -= rngBits
+					sign = 1
+				}
+			}
+
+			signBits = signBits<<1 | sign
 		}
-
-		signBits = signBits<<1 | sign
+		c.low = low
 	}
 
 	npos := bits.OnesCount16(sigBits)
