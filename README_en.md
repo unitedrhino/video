@@ -21,6 +21,7 @@ The code was extracted from UnitedRhino's `share/h264` and `share/h265` packages
 - **RK3576 hardware transcode backend**: loads Rockchip MPP 1.3.9 on Linux ARM64 via PureGo, probes the SoC, library fingerprint, and real HEVC-decode/H.264-encode sessions, and supports tagged AUs; callers fall back to the pure-Go transcoder when hardware is unavailable.
 - **SIMD and platforms**: `h265` ships amd64 (AVX2/AVX-512), arm64 (NEON), and riscv64 (RVV with `GORISCV64=rva23u64`) assembly; `h264enc` ships amd64/arm64 assembly optimization; everything falls back to pure Go with `-tags noasm`.
 - **No cgo, no runtime process dependency**: product code never invokes FFmpeg or external encoder processes; `rkmpp` uses pure-Go dynamic binding to load the system MPP shared library and still needs no cgo.
+- 🎵 **Audio/video pairing**: pair with [unitedrhino/audio](https://github.com/unitedrhino/audio), the pure-Go audio codec and streaming transcoding library (G.711/G.722/G.726/LPCM/Opus/AAC-LC/LATM, resampling and PTS), to build a complete pure-Go real-time audio/video stack for UnitedRhino.
 
 ## Packages
 
@@ -212,9 +213,13 @@ Top-level code is licensed under [Apache-2.0](LICENSE). Subdirectories retain th
 
 ## Community
 
-Issues and PRs are welcome. UnitedRhino open-source projects:
+Join us in any of these ways:
 
-- IoT platform: [unitedrhino/things](https://github.com/unitedrhino/things)
-- Document parsing: [unitedrhino/docling](https://github.com/unitedrhino/docling)
-- CAD parsing: [unitedrhino/go-cad](https://github.com/unitedrhino/go-cad)
-- Website: [unitedrhino.com](https://www.unitedrhino.com/)
+- Issues / PRs: this repository
+- ⭐ Star our IoT platform [unitedrhino/things](https://github.com/unitedrhino/things) — **UnitedRhino, the AI · IoT · SaaS foundation**: connect devices in minutes, debug them with your own AI (Skills / CLI), and combine device data with business tools to build AI applications, then grow them into customer-facing SaaS, industry apps and smart terminals. Free basic edition, private deployment supported. Website: [unitedrhino.com](https://www.unitedrhino.com/zh-CN)
+- 🎵 Audio/video pairing: [unitedrhino/audio](https://github.com/unitedrhino/audio) — pure-Go audio codecs and streaming transcoding (G.711/G.722/G.726/LPCM/Opus/AAC-LC/LATM); see also [unitedrhino/docling](https://github.com/unitedrhino/docling) and [unitedrhino/go-cad](https://github.com/unitedrhino/go-cad)
+- Follow our WeChat Official Account (云物通科技) for release updates and audio/video codec write-ups:
+
+<p align="center">
+  <img src="assets/wechat-official-account.jpg" alt="WeChat Official Account QR code" width="200"/>
+</p>
