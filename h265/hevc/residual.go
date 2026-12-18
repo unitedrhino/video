@@ -483,7 +483,7 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 ) {
 	xS, yS := int(sb.x), int(sb.y)
 
-	coeffScan := scanOrder[2][scanIdx]
+	coeffScan := (*[numSbCoeff]scanPos)(unsafe.Pointer(unsafe.SliceData(scanOrder[2][scanIdx])))
 
 	ctxSet := 0
 	if subBlock > 0 && b.cIdx == 0 {
@@ -591,7 +591,7 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 		greater2 = c.decodeBin(ctxCoeffAbsLevelGreater2Flag+ctx) != 0
 	}
 
-	signHidden := lastSig-firstSig > 3 && !b.transquantBypass
+	hidden := p.signDataHidingEnabled && lastSig-firstSig > 3 && !b.transquantBypass
 
 	// 符号同样用位图承载：按扫描逆序推入，最先处理的系数（扫描序最大）
 	// 落在最高位；读取端按 popcount 对齐取位，与旧数组的按 k 索引等价。
@@ -603,7 +603,7 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 			k := 15 - bits.TrailingZeros16(r)
 
 			sign := uint16(0)
-			if !(p.signDataHidingEnabled && signHidden && k == firstSig) {
+			if !(hidden && k == firstSig) {
 				low <<= 1
 				if low&cabacMask == 0 {
 					c.low = low
@@ -680,18 +680,15 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 		sumAbs += level
 
-		sign := signShift&0x8000 != 0
+		signMask := -int32((signShift >> 15) & 1)
 		signShift <<= 1
+		level = (level ^ signMask) - signMask
 
-		if sign {
+		if hidden && k == firstSig && sumAbs&1 != 0 {
 			level = -level
 		}
 
-		if p.signDataHidingEnabled && signHidden && k == firstSig && sumAbs%2 == 1 {
-			level = -level
-		}
-
-		pos := coeffScan[k]
+		pos := &coeffScan[k]
 		xC, yC := xS<<2+int(pos.x), yS<<2+int(pos.y)
 		coef[yC*n+xC] = level
 

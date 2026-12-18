@@ -81,6 +81,11 @@ type ctuDecoder struct {
 	curY      int
 	curTbAddr int32
 	curRs     int
+	availOK   bool
+	availX    int
+	availY    int
+	availAddr int32
+	availRs   int
 	cuX       int
 	cuY       int
 	cuSize    int
@@ -325,7 +330,16 @@ func (d *ctuDecoder) available(xCurr, yCurr, xN, yN int) bool {
 		return false
 	}
 
-	if d.minTbAddr[d.tbIndex(xN, yN)] >= d.minTbAddr[d.tbIndex(xCurr, yCurr)] {
+	if !d.availOK || xCurr != d.availX || yCurr != d.availY {
+		d.availOK, d.availX, d.availY = true, xCurr, yCurr
+		d.availAddr = d.minTbAddr[d.tbIndex(xCurr, yCurr)]
+		if !d.simpleAvail {
+			cw := int(d.s.picWidthInCtbs)
+			d.availRs = (yCurr>>d.s.ctbLog2SizeY)*cw + xCurr>>d.s.ctbLog2SizeY
+		}
+	}
+
+	if d.minTbAddr[d.tbIndex(xN, yN)] >= d.availAddr {
 		return false
 	}
 
@@ -336,10 +350,9 @@ func (d *ctuDecoder) available(xCurr, yCurr, xN, yN int) bool {
 	}
 
 	cw := int(d.s.picWidthInCtbs)
-	curRs := (yCurr>>d.s.ctbLog2SizeY)*cw + xCurr>>d.s.ctbLog2SizeY
 	nbRs := (yN>>d.s.ctbLog2SizeY)*cw + xN>>d.s.ctbLog2SizeY
 
-	if d.tileID[d.rsToTs[curRs]] != d.tileID[d.rsToTs[nbRs]] {
+	if d.tileID[d.rsToTs[d.availRs]] != d.tileID[d.rsToTs[nbRs]] {
 		return false
 	}
 
