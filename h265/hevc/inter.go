@@ -487,11 +487,11 @@ func combineInto[P pixel](d *ctuDecoder, dst []P, off, stride, w, h, cIdx, bd in
 			d.s.highPrecisionOffsets)
 	case m.pred[0]:
 		w0, o0 := weight(0)
-		weightUni(dst, off, stride, buf[0], w, w, h, w0, o0, denom, bd,
+		weightUniCombine(dst, off, stride, buf[0], w, w, h, w0, o0, denom, bd,
 			d.s.highPrecisionOffsets)
 	case m.pred[1]:
 		w1, o1 := weight(1)
-		weightUni(dst, off, stride, buf[1], w, w, h, w1, o1, denom, bd,
+		weightUniCombine(dst, off, stride, buf[1], w, w, h, w1, o1, denom, bd,
 			d.s.highPrecisionOffsets)
 	default:
 		return ErrInvalid
