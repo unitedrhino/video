@@ -183,6 +183,18 @@ var cabacRenormShift = [64]uint8{
 // bit 16..23 = bin=1 时的下一状态 cabacTransition[st][1]。
 // 编码器按 bin 值 b 直接取 row>>(8+8*b),与原查表语义逐位一致,
 // 由 TestCABACDecisionRowDerived 与差分参考模型测试守护。
+// cabacRenormPack 将重归一化移位量与移位后的 range 打包为一表项：
+// 低 3 位为 shift，高位为 i<<shift。encodeDecision 一次装载即可完成
+// range 归一化并供 low 移位，避免逐 bin 的变长移位与额外表访问。
+var cabacRenormPack = func() [512]uint32 {
+	var t [512]uint32
+	for i := range t {
+		sh := uint32(cabacRenormShift[i>>3])
+		t[i] = (uint32(i)<<sh)<<3 | sh
+	}
+	return t
+}()
+
 var cabacDecisionRow [128][4]uint32
 
 // cabacDecisionRowFlat 是同一合并决策表的一维平铺副本,按 st*4+col 索引。

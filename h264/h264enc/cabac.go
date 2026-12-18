@@ -145,8 +145,9 @@ func (c *cabacEncoder) encodeDecision(ctx int, bit bool) {
 
 	// 内联 renorm:range 左移回 [256,511],low 与 queue 同步左移;
 	// rng>>3 恒 <64,cabacRenormShift 定长 64,掩码索引消除越界检查。
-	shift := int(cabacRenormShift[uint32(c.rng>>3)&63])
-	c.rng <<= shift
+	pack := cabacRenormPack[c.rng&511]
+	shift := int(pack & 7)
+	c.rng = int(pack >> 3)
 	c.low <<= uint(shift)
 	// 内联 putByte:queue 为负时本字节延后输出。
 	q := c.queue + shift
