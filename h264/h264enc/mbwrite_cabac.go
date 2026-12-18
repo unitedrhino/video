@@ -1,0 +1,661 @@
+package h264enc
+
+// mbwrite_cabac.go 接入 H.264 Main profile 的 CABAC 宏块语法与残差编码。
+// 文件复用 mbWrite 已完成的变换量化、重建和邻块缓存，只替换熵编码写出部分。
+// 首期使用固定邻接上下文压缩实现范围，残差 significant/last/level 上下文按标准编码。
+
+// cabacMBState 保存 CABAC 模式决策所需的左邻/上邻宏块语法状态。
+type cabacMBState struct {
+	valid      bool      // 是否与当前 slice 相邻
+	skip       bool      // 是否为 skip 宏块
+	typ        int       // 宏块类型
+	cbp        int       // coded_block_pattern
+	chromaPred int       // 色度帧内预测模式
+	dcLuma     bool      // I16x16 亮度直流是否存在残差
+	dcChromaU  bool      // U 色度直流是否存在残差
+	dcChromaV  bool      // V 色度直流是否存在残差
+	mvd        [16]Point // 展开到 4x4 块的运动向量差
+}
+
+// cabacInitSlice 在 slice 头后写入对齐位并初始化当前 slice 的 CABAC 上下文。
+func cabacInitSlice(enc *encoderT) {
+	w := enc.nal.Bits()
+	if pad := (-w.PosBits()) & 7; pad != 0 {
+		w.PutBits(pad, (1<<uint(pad))-1)
+	}
+	if enc.cabacScratch == nil {
+		enc.cabacScratch = &cabacEncoder{}
+	}
+	cb := enc.cabacScratch
+	cb.Init(w.Bytes(), enc.slice.typ == sliceTypeI, enc.rc.qp)
+	enc.cabac = cb
+	enc.cabacLeftValid = false
+	enc.cabacPrevDQP = false
+	enc.cabacPrevType = 0
+	enc.cabacPrevCBP = 0
+	for i := range enc.cabacTop {
+		enc.cabacTop[i] = cabacMBState{}
+	}
+	w.Reset()
+}
+
+// cabacEndSlice 排出 CABAC 终止位并追加到当前 NAL，不再补写 CAVLC 的 rbsp_stop_one_bit。
+func cabacEndSlice(enc *encoderT) {
+	if enc.cabac == nil {
+		enc.nal.End()
+		return
+	}
+	enc.nal.AppendRBSP(enc.cabac.Flush(enc.frame.num))
+	enc.cabac = nil
+}
+
+// cabacSkipContext 计算 P slice skip_flag 的左/上邻上下文。
+func cabacSkipContext(enc *encoderT) int {
+	ctx := 11
+	if enc.cabacLeftValid && !enc.cabacLeft.skip {
+		ctx++
+	}
+	if enc.mb.y > enc.slice.startRow && enc.cabacTop[enc.mb.x].valid && !enc.cabacTop[enc.mb.x].skip {
+		ctx++
+	}
+	return ctx
+}
+
+// cabacWriteSkip 立即写出 P slice 的 skip_flag；CABAC 不使用 skip_run 游程。
+func cabacWriteSkip(enc *encoderT) {
+	if enc.cabac == nil {
+		return
+	}
+	enc.cabac.Decision(cabacSkipContext(enc), true)
+	cabacStoreMB(enc, cabacMBState{valid: true, skip: true, typ: -1})
+}
+
+// cabacIntraPred 写出一个 Intra 4x4 预测模式。
+func cabacIntraPred(cb *cabacEncoder, pred, mode int) {
+	if pred == mode {
+		cb.Decision(68, true)
+		return
+	}
+	cb.Decision(68, false)
+	if mode > pred {
+		mode--
+	}
+	cb.Decision(69, mode&1 != 0)
+	cb.Decision(69, mode&2 != 0)
+	cb.Decision(69, mode&4 != 0)
+}
+
+// cabacIntraHeader 写出 I slice 或 P slice 内 Intra 宏块的 mb_type 前缀。
+func cabacIntraHeader(enc *encoderT, cbpl, cbpc, predMode int, inP bool) {
+	cb := enc.cabac
+	ctx0, ctx1, ctx2, ctx3, ctx4, ctx5 := 3, 6, 7, 8, 9, 10
+	if !inP {
+		if enc.cabacLeftValid && enc.cabacLeft.typ != 5 {
+			ctx0++
+		}
+		if enc.mb.y > enc.slice.startRow && enc.cabacTop[enc.mb.x].valid && enc.cabacTop[enc.mb.x].typ != 5 {
+			ctx0++
+		}
+	}
+	if inP {
+		cb.DecisionNoUpdate(14, true)
+		ctx0, ctx1, ctx2, ctx3, ctx4, ctx5 = 17, 18, 19, 19, 20, 20
+	}
+	if enc.mb.typ == 5 {
+		cb.DecisionNoUpdate(ctx0, false)
+		return
+	}
+	cb.DecisionNoUpdate(ctx0, true)
+	cb.Terminal()
+	cb.DecisionNoUpdate(ctx1, cbpl != 0)
+	if cbpc == 0 {
+		cb.DecisionNoUpdate(ctx2, false)
+	} else {
+		cb.Decision(ctx2, true)
+		cb.DecisionNoUpdate(ctx3, cbpc > 1)
+	}
+	cb.Decision(ctx4, predMode>>1 != 0)
+	cb.DecisionNoUpdate(ctx5, predMode&1 != 0)
+}
+
+// cabacMVDX 写出 MVD 的一个分量，base 为 40（水平）或 47（垂直）。
+func cabacMVDX(cb *cabacEncoder, value int16, base, ctx int) {
+	if value == 0 {
+		cb.Decision(base+ctx, false)
+		return
+	}
+	cb.Decision(base+ctx, true)
+	cabacMVDMagnitude(cb, base, absInt(int(value)))
+	cb.Bypass(value < 0)
+}
+
+// cabacMVDContext 按当前块左上邻的 MVD 绝对值之和计算水平/垂直上下文增量。
+func cabacMVDContext(enc *encoderT, current [16]Point, x, y int) (int, int) {
+	sumX, sumY := 0, 0
+	if x > 0 {
+		v := current[y*4+x-1]
+		sumX += absInt(int(v.X))
+		sumY += absInt(int(v.Y))
+	} else if enc.cabacLeftValid {
+		v := enc.cabacLeft.mvd[y*4+3]
+		sumX += absInt(int(v.X))
+		sumY += absInt(int(v.Y))
+	}
+	if y > 0 {
+		v := current[(y-1)*4+x]
+		sumX += absInt(int(v.X))
+		sumY += absInt(int(v.Y))
+	} else if enc.mb.y > enc.slice.startRow && enc.cabacTop[enc.mb.x].valid {
+		v := enc.cabacTop[enc.mb.x].mvd[12+x]
+		sumX += absInt(int(v.X))
+		sumY += absInt(int(v.Y))
+	}
+	return boolInt(sumX > 2) + boolInt(sumX > 32), boolInt(sumY > 2) + boolInt(sumY > 32)
+}
+
+// cabacMVDMagnitude 写出 MVD 绝对值的条件上下文部分，符号由调用方以 bypass 写出。
+func cabacMVDMagnitude(cb *cabacEncoder, base, value int) {
+	ctxes := [8]int{3, 4, 5, 6, 6, 6, 6, 6}
+	if value < 9 {
+		for i := 1; i < value; i++ {
+			cb.Decision(base+ctxes[i-1], true)
+		}
+		cb.Decision(base+ctxes[value-1], false)
+		return
+	}
+	for i := 1; i < 9; i++ {
+		cb.Decision(base+ctxes[i-1], true)
+	}
+	cb.UEBypass(3, value-9)
+}
+
+// cabacCBP 写出非 Intra16x16 宏块的亮度与色度 coded_block_pattern。
+func cabacCBP(enc *encoderT, cbpl, cbpc int) {
+	cb := enc.cabac
+	cbpL, cbpT := -1, -1
+	if enc.cabacLeftValid {
+		cbpL = enc.cabacLeft.cbp
+	}
+	if enc.mb.y > enc.slice.startRow && enc.cabacTop[enc.mb.x].valid {
+		cbpT = enc.cabacTop[enc.mb.x].cbp
+	}
+	cb.Decision(76-((cbpL>>1)&1)-((cbpT>>1)&2), cbpl&1 != 0)
+	cb.Decision(76-(cbpl&1)-((cbpT>>2)&2), cbpl&2 != 0)
+	cb.Decision(76-((cbpL>>3)&1)-((cbpl<<1)&2), cbpl&4 != 0)
+	cb.DecisionNoUpdate(76-((cbpl>>2)&1)-(cbpl&2), cbpl&8 != 0)
+
+	ctx := 0
+	cbpA, cbpB := cbpL&0x30, cbpT&0x30
+	if cbpA != 0 && cbpL != -1 {
+		ctx++
+	}
+	if cbpB != 0 && cbpT != -1 {
+		ctx += 2
+	}
+	cb.DecisionNoUpdate(77+ctx, cbpc != 0)
+	if cbpc != 0 {
+		ctx = 4
+		if cbpA == 0x20 {
+			ctx++
+		}
+		if cbpB == 0x20 {
+			ctx += 2
+		}
+		cb.DecisionNoUpdate(77+ctx, cbpc > 1)
+	}
+}
+
+// cabacQPDelta 写出宏块级 QP 差；固定 QP 路径只写一个终止 0。
+func cabacQPDelta(enc *encoderT) {
+	cb := enc.cabac
+	delta := enc.rc.qp - enc.rc.prevQP
+	ctx := 0
+	if enc.cabacPrevDQP && (enc.cabacPrevType >= 6 || enc.cabacPrevCBP&0x3f != 0) {
+		ctx = 1
+	}
+	if delta == 0 {
+		cb.DecisionNoUpdate(60+ctx, false)
+		enc.cabacPrevDQP = false
+		return
+	}
+	value := absInt(delta)
+	for i := 0; i < value; i++ {
+		cb.Decision(60+ctx, true)
+		ctx = 2 + (ctx >> 1)
+	}
+	cb.DecisionNoUpdate(60+ctx, false)
+	enc.cabacPrevDQP = true
+	enc.rc.prevQP = enc.rc.qp
+}
+
+// mbWriteCABAC 写出当前非 skip 宏块的 CABAC 语法、残差和邻接上下文。
+func mbWriteCABAC(enc *encoderT, cbpl, cbpc, intra16x16Flag, mbTypeSvc int, nnzTop, nnzLeft []uint8) {
+	cb := enc.cabac
+	scr := &enc.scratch
+	if enc.slice.typ != sliceTypeI {
+		cb.Decision(cabacSkipContext(enc), false)
+	}
+
+	if enc.slice.typ == sliceTypeI || enc.mb.typ >= 5 {
+		cabacIntraHeader(enc, cbpl, cbpc, enc.mb.i16.predModeLuma, enc.slice.typ == sliceTypeP)
+	} else {
+		switch enc.mb.typ {
+		case 0:
+			cb.DecisionNoUpdate(14, false)
+			cb.DecisionNoUpdate(15, false)
+			cb.DecisionNoUpdate(16, false)
+		case 1:
+			cb.DecisionNoUpdate(14, false)
+			cb.DecisionNoUpdate(15, true)
+			cb.DecisionNoUpdate(17, true)
+		case 2:
+			cb.DecisionNoUpdate(14, false)
+			cb.DecisionNoUpdate(15, true)
+			cb.DecisionNoUpdate(17, false)
+		case 3:
+			cb.DecisionNoUpdate(14, false)
+			cb.DecisionNoUpdate(15, false)
+			cb.DecisionNoUpdate(16, true)
+			for i := 0; i < 4; i++ {
+				cb.Decision(21, true)
+			}
+		}
+	}
+
+	if enc.mb.typ >= 5 {
+		if enc.mb.typ == 5 {
+			var actual [16]int8
+			for syntax := 0; syntax < 16; syntax++ {
+				j := int(decodeBlockScan[syntax])
+				r, c := j>>2, j&3
+				cl := enc.mb.i4x4Left[r]
+				if c > 0 {
+					cl = actual[j-1]
+				}
+				ct := enc.mb.i4x4Top[c]
+				if r > 0 {
+					ct = actual[j-4]
+				}
+				pred := 2
+				if cl >= 0 && ct >= 0 {
+					pred = int(cl)
+					if int(ct) < pred {
+						pred = int(ct)
+					}
+				}
+				mode := int(enc.mb.i4x4Actual[j])
+				actual[j] = int8(mode)
+				cabacIntraPred(cb, pred, mode)
+			}
+		}
+		predModeChroma := enc.mb.i16.predModeLuma
+		if predModeChroma&1 == 0 {
+			predModeChroma ^= 2
+		}
+		chromaCtx := 64
+		if enc.cabacLeftValid && enc.cabacLeft.chromaPred != 0 {
+			chromaCtx++
+		}
+		if enc.mb.y > enc.slice.startRow && enc.cabacTop[enc.mb.x].valid && enc.cabacTop[enc.mb.x].chromaPred != 0 {
+			chromaCtx++
+		}
+		cb.DecisionNoUpdate(chromaCtx, predModeChroma > 0)
+		if predModeChroma > 0 {
+			cb.Decision(67, predModeChroma > 1)
+			if predModeChroma > 1 {
+				cb.DecisionNoUpdate(67, predModeChroma > 2)
+			}
+		}
+		meMvMedianpredictorPut(enc, 0, 0, 4, 4, mvNA())
+	} else {
+		x, y := 0, 0
+		dx, dy := 4, 4
+		if enc.mb.typ&2 != 0 {
+			dx = 2
+		}
+		if enc.mb.typ&1 != 0 {
+			dy = 2
+		}
+		var currentMvd [16]Point
+		for part := 0; ; part++ {
+			ctxX, ctxY := cabacMVDContext(enc, currentMvd, x, y)
+			mvd := enc.mb.mvd[part]
+			cabacMVDX(cb, mvd.X, 40, ctxX)
+			cabacMVDX(cb, mvd.Y, 47, ctxY)
+			for by := 0; by < dy; by++ {
+				for bx := 0; bx < dx; bx++ {
+					currentMvd[(y+by)*4+x+bx] = mvd
+				}
+			}
+			meMvMedianpredictorPut(enc, x, y, dx, dy, enc.mb.mv[part])
+			meMvDfmatrixPut(enc.df.dfMv[:], x, y, dx, dy, enc.mb.mv[part])
+			x = (x + dx) & 3
+			if x == 0 {
+				y = (y + dy) & 3
+				if y == 0 {
+					break
+				}
+			}
+		}
+	}
+
+	if mbTypeSvc < 6 {
+		cabacCBP(enc, cbpl, cbpc)
+	}
+	if cbpl != 0 || cbpc != 0 || intra16x16Flag != 0 {
+		cabacQPDelta(enc)
+	} else {
+		enc.cabacPrevDQP = false
+	}
+
+	dcLuma, dcChromaU, dcChromaV := false, false, false
+	defaultNNZ := uint8(0)
+	if enc.mb.typ >= 5 {
+		defaultNNZ = nnzNA
+	}
+	var blockNNZ [16]uint8
+	for i := range blockNNZ {
+		blockNNZ[i] = nnzNA
+	}
+	if intra16x16Flag != 0 {
+		leftDC, topDC := uint8(1), uint8(1)
+		if enc.cabacLeftValid && !enc.cabacLeft.dcLuma {
+			leftDC = 0
+		}
+		if enc.mb.y > enc.slice.startRow && enc.cabacTop[enc.mb.x].valid && !enc.cabacTop[enc.mb.x].dcLuma {
+			topDC = 0
+		}
+		dcLuma = cabacResidualBlock(cb, scr.quantDc[:], 16, 85, 105, 166, 227, leftDC, topDC) != 0
+		if cbpl != 0 {
+			for syntax := 0; syntax < 16; syntax++ {
+				j := int(decodeBlockScan[syntax])
+				r, c := j>>2, j&3
+				left, top := nnzLeft[r], nnzTop[c]
+				if c > 0 {
+					left = blockNNZ[j-1]
+				} else if !enc.cabacLeftValid {
+					left = defaultNNZ
+				}
+				if r > 0 {
+					top = blockNNZ[j-4]
+				} else if enc.mb.y == enc.slice.startRow {
+					top = defaultNNZ
+				}
+				nnz := cabacResidualBlock(cb, scr.qy[j].qv[:], 15, 89, 120, 181, 237, left, top)
+				blockNNZ[j] = uint8(nnz)
+				if nnz != 0 {
+					enc.df.nzflag |= 1 << uint(5+c+5*r)
+				}
+			}
+		} else {
+			clear(blockNNZ[:])
+		}
+	} else {
+		for syntax := 0; syntax < 16; syntax++ {
+			j := int(decodeBlockScan[syntax])
+			r, c := j>>2, j&3
+			if cbpl&(1<<uint(syntax>>2)) == 0 {
+				blockNNZ[j] = 0
+				continue
+			}
+			left, top := nnzLeft[r], nnzTop[c]
+			if c > 0 {
+				left = blockNNZ[j-1]
+			} else if !enc.cabacLeftValid {
+				left = defaultNNZ
+			}
+			if r > 0 {
+				top = blockNNZ[j-4]
+			} else if enc.mb.y == enc.slice.startRow {
+				top = defaultNNZ
+			}
+			nnz := cabacResidualBlock(cb, scr.qy[j].qv[:], 16, 93, 134, 195, 247, left, top)
+			blockNNZ[j] = uint8(nnz)
+			if nnz != 0 {
+				enc.df.nzflag |= 1 << uint(5+c+5*r)
+			}
+		}
+	}
+	for i := 0; i < 4; i++ {
+		nnzTop[i] = blockNNZ[12+i]
+		nnzLeft[i] = blockNNZ[i*4+3]
+	}
+
+	if cbpc != 0 {
+		for uv := 1; uv < 3; uv++ {
+			qdc := scr.quantDcU[:]
+			if uv == 2 {
+				qdc = scr.quantDcV[:]
+			}
+			defaultDC := uint8(0)
+			if enc.mb.typ >= 5 {
+				defaultDC = 1
+			}
+			leftDC, topDC := defaultDC, defaultDC
+			if enc.cabacLeftValid {
+				leftDC = 0
+				if uv == 1 && enc.cabacLeft.dcChromaU {
+					leftDC = 1
+				}
+				if uv == 2 && enc.cabacLeft.dcChromaV {
+					leftDC = 1
+				}
+			}
+			if enc.mb.y > enc.slice.startRow && enc.cabacTop[enc.mb.x].valid {
+				topDC = 0
+				if uv == 1 && enc.cabacTop[enc.mb.x].dcChromaU {
+					topDC = 1
+				}
+				if uv == 2 && enc.cabacTop[enc.mb.x].dcChromaV {
+					topDC = 1
+				}
+			}
+			hasDC := cabacResidualBlock(cb, qdc, 4, 97, 149, 210, 257, leftDC, topDC) != 0
+			if uv == 1 {
+				dcChromaU = hasDC
+			} else {
+				dcChromaV = hasDC
+			}
+		}
+		if cbpc > 1 {
+			for uv := 1; uv < 3; uv++ {
+				nnzOff := 4
+				if uv == 2 {
+					nnzOff = 6
+				}
+				var planeNNZ [4]uint8
+				for i := range planeNNZ {
+					planeNNZ[i] = nnzNA
+				}
+				pquv := scr.qu[:]
+				if uv == 2 {
+					pquv = scr.qv[:]
+				}
+				for i := 0; i < 4; i++ {
+					r, c := i>>1, i&1
+					left, top := nnzLeft[nnzOff+r], nnzTop[nnzOff+c]
+					if c > 0 {
+						left = planeNNZ[i-1]
+					} else if !enc.cabacLeftValid {
+						left = defaultNNZ
+					}
+					if r > 0 {
+						top = planeNNZ[i-2]
+					} else if enc.mb.y == enc.slice.startRow {
+						top = defaultNNZ
+					}
+					planeNNZ[i] = uint8(cabacResidualBlock(cb, pquv[i].qv[:], 15, 101, 152, 213, 266, left, top))
+				}
+				for i := 0; i < 2; i++ {
+					nnzTop[nnzOff+i] = planeNNZ[2+i]
+					nnzLeft[nnzOff+i] = planeNNZ[i*2+1]
+				}
+			}
+		}
+	}
+	if cbpc != 2 {
+		for i := 4; i < 8; i++ {
+			nnzTop[i] = 0
+			nnzLeft[i] = 0
+		}
+	}
+	chromaPred := 0
+	if enc.mb.typ >= 5 {
+		chromaPred = enc.mb.i16.predModeLuma
+		if chromaPred&1 == 0 {
+			chromaPred ^= 2
+		}
+	}
+	cabacStoreMB(enc, cabacMBState{
+		valid:      true,
+		typ:        enc.mb.typ,
+		cbp:        cbpl | (cbpc << 4),
+		chromaPred: chromaPred,
+		dcLuma:     dcLuma,
+		dcChromaU:  dcChromaU,
+		dcChromaV:  dcChromaV,
+	})
+}
+
+// cabacStoreMB 保存当前宏块的 CABAC 邻接状态，并把分区 MVD 展开到 4x4 块。
+func cabacStoreMB(enc *encoderT, state cabacMBState) {
+	if !state.skip && state.typ < 5 {
+		x, y := 0, 0
+		dx, dy := 4, 4
+		if state.typ&2 != 0 {
+			dx = 2
+		}
+		if state.typ&1 != 0 {
+			dy = 2
+		}
+		for part := 0; ; part++ {
+			mvd := enc.mb.mvd[part]
+			for by := 0; by < dy; by++ {
+				for bx := 0; bx < dx; bx++ {
+					state.mvd[(y+by)*4+x+bx] = mvd
+				}
+			}
+			x = (x + dx) & 3
+			if x == 0 {
+				y = (y + dy) & 3
+				if y == 0 {
+					break
+				}
+			}
+		}
+	}
+	enc.cabacTop[enc.mb.x] = state
+	enc.cabacLeft = state
+	enc.cabacLeftValid = true
+	enc.cabacPrevType = state.typ
+	enc.cabacPrevCBP = state.cbp
+	if state.skip {
+		enc.cabacPrevDQP = false
+	}
+}
+
+// cabacResidualBlock 写出 coded_block_flag，并在存在残差时写出完整块。
+func cabacResidualBlock(cb *cabacEncoder, quant []int16, count, cbfBase, sigBase, lastBase, levelBase int, nza, nzb uint8) int {
+	nnz := 0
+	for i := 0; i < count; i++ {
+		if cabacCoeffAt(quant, count, i) != 0 {
+			nnz++
+		}
+	}
+	ctx := cbfBase + 2*boolInt(nzb != 0) + boolInt(nza != 0)
+	cb.Decision(ctx, nnz != 0)
+	if nnz == 0 {
+		return 0
+	}
+	cabacResidualData(cb, quant, count, sigBase, lastBase, levelBase)
+	return nnz
+}
+
+// cabacResidualData 按 H.264 CABAC 的 significant/last/level 顺序写出一个非零残差块。
+func cabacResidualData(cb *cabacEncoder, quant []int16, count, sigBase, lastBase, levelBase int) {
+	last := count - 1
+	for last > 0 && cabacCoeffAt(quant, count, last) == 0 {
+		last--
+	}
+	var coeffs [16]int
+	coeffCount := 0
+	for i := 0; i <= last; i++ {
+		coeff := cabacCoeffAt(quant, count, i)
+		if coeff != 0 {
+			coeffs[coeffCount] = coeff
+			coeffCount++
+		}
+		if i == count-1 {
+			// 块末尾非零系数由解码端推断，不写 significant/last。
+			break
+		}
+		if coeff != 0 {
+			cb.Decision(sigBase+i, true)
+			if i == last {
+				cb.Decision(lastBase+i, true)
+				break
+			}
+			cb.Decision(lastBase+i, false)
+		} else {
+			cb.Decision(sigBase+i, false)
+		}
+	}
+
+	absLevel1 := [8]int{1, 2, 3, 4, 0, 0, 0, 0}
+	absLevelGT1 := [8]int{5, 5, 5, 5, 6, 7, 8, 9}
+	transitionOne := [8]int{1, 2, 3, 3, 4, 5, 6, 7}
+	transitionGT1 := [8]int{4, 4, 4, 4, 5, 6, 7, 7}
+	node := 0
+	for i := coeffCount - 1; i >= 0; i-- {
+		coeff := coeffs[i]
+		value := absInt(coeff)
+		ctx := levelBase + absLevel1[node]
+		if value > 1 {
+			cb.Decision(ctx, true)
+			ctx = levelBase + absLevelGT1[node]
+			for j := min(value, 15) - 2; j > 0; j-- {
+				cb.Decision(ctx, true)
+			}
+			if value < 15 {
+				cb.Decision(ctx, false)
+			} else {
+				cb.UEBypass(0, value-15)
+			}
+			node = transitionGT1[node]
+		} else {
+			cb.Decision(ctx, false)
+			node = transitionOne[node]
+		}
+		cb.Bypass(coeff < 0)
+	}
+}
+
+// cabacCoeffAt 按 CABAC 扫描顺序读取 minih264 的转置量化布局。
+// 16 系数块使用完整 zigzag 逆序，15 系数 AC 块排除直流后单独逆序，2x2 色度直流使用正序。
+func cabacCoeffAt(quant []int16, count, scan int) int {
+	if count == 4 {
+		return int(quant[scan])
+	}
+	if count == 15 {
+		scanTable := [15]int{4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15}
+		return int(quant[scanTable[scan]])
+	}
+	scanTable := [16]int{0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15}
+	return int(quant[scanTable[scan]])
+}
+
+// absInt 返回整数绝对值。
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// boolInt 将布尔值转换为 0 或 1。
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}

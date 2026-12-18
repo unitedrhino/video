@@ -1,0 +1,39 @@
+//go:build arm64 && !noasm
+
+// 文件说明：每次处理八行，NEON 累加相邻像素差，分别归约左右四对。
+#include "textflag.h"
+
+TEXT ·skipLumaSADAsm(SB), NOSPLIT, $0-40
+	MOVD a+0(FP), R0
+	MOVD b+8(FP), R1
+	MOVD aStride+16(FP), R2
+	MOVD bStride+24(FP), R3
+	MOVD sad+32(FP), R4
+	MOVD $2, R5
+halves:
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	MOVD $4, R6
+rows:
+	VLD1.P (R0)(R2), [V0.B16]
+	VLD1.P (R1)(R3), [V1.B16]
+	WORD $0x6e217400 // UABD V0.16B, V0.16B, V1.16B
+	WORD $0x6e206802 // UADALP V2.8H, V0.16B
+	VLD1.P (R0)(R2), [V0.B16]
+	VLD1.P (R1)(R3), [V1.B16]
+	WORD $0x6e217400 // UABD V0.16B, V0.16B, V1.16B
+	WORD $0x6e206803 // UADALP V3.8H, V0.16B
+	SUB $1, R6
+	CBNZ R6, rows
+	VADD V3.H8, V2.H8, V2.H8
+	VADDV V2.H4, V3
+	VMOV V3.H[0], R7
+	MOVD R7, (R4)
+	VEXT $8, V2.B16, V2.B16, V2.B16
+	VADDV V2.H4, V3
+	VMOV V3.H[0], R7
+	MOVD R7, 8(R4)
+	ADD $16, R4
+	SUB $1, R5
+	CBNZ R5, halves
+	RET

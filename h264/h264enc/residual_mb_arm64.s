@@ -1,0 +1,60 @@
+//go:build arm64 && !noasm
+
+// 文件说明：两个独立4×4残差块的8路整数变换，系数范围适合int16。
+#include "textflag.h"
+#include "go_asm.h"
+
+#define FWD4 \
+	VADD V3.H8, V0.H8, V4.H8; \
+	VSUB V3.H8, V0.H8, V5.H8; \
+	VADD V2.H8, V1.H8, V6.H8; \
+	VSUB V2.H8, V1.H8, V7.H8; \
+	VADD V6.H8, V4.H8, V0.H8; \
+	VSHL $1, V5.H8, V1.H8; \
+	VADD V7.H8, V1.H8, V1.H8; \
+	VSUB V6.H8, V4.H8, V2.H8; \
+	VSHL $1, V7.H8, V3.H8; \
+	VSUB V3.H8, V5.H8, V3.H8
+
+TEXT ·fwdResidualPairNEON(SB), NOSPLIT, $0-32
+	MOVD inp+0(FP), R0
+	MOVD pred+8(FP), R1
+	MOVD stride+16(FP), R2
+	MOVD q+24(FP), R3
+	ADD $quantT_dq, R3
+	VLD1 (R0), [V0.B8]
+	VLD1 (R1), [V4.B8]
+	WORD $0x2e242000 // USUBL V0.8H, V0.8B, V4.8B
+	ADD R2, R0
+	ADD $16, R1
+	VLD1 (R0), [V1.B8]
+	VLD1 (R1), [V4.B8]
+	WORD $0x2e242021
+	ADD R2, R0
+	ADD $16, R1
+	VLD1 (R0), [V2.B8]
+	VLD1 (R1), [V4.B8]
+	WORD $0x2e242042
+	ADD R2, R0
+	ADD $16, R1
+	VLD1 (R0), [V3.B8]
+	VLD1 (R1), [V4.B8]
+	WORD $0x2e242063
+	FWD4
+	VTRN1 V1.H8, V0.H8, V4.H8
+	VTRN2 V1.H8, V0.H8, V5.H8
+	VTRN1 V3.H8, V2.H8, V6.H8
+	VTRN2 V3.H8, V2.H8, V7.H8
+	VTRN1 V6.S4, V4.S4, V0.S4
+	VTRN1 V7.S4, V5.S4, V1.S4
+	VTRN2 V6.S4, V4.S4, V2.S4
+	VTRN2 V7.S4, V5.S4, V3.S4
+	FWD4
+	VZIP1 V1.D2, V0.D2, V4.D2
+	VZIP1 V3.D2, V2.D2, V5.D2
+	VZIP2 V1.D2, V0.D2, V6.D2
+	VZIP2 V3.D2, V2.D2, V7.D2
+	VST1 [V4.H8, V5.H8], (R3)
+	ADD $quantT__size, R3
+	VST1 [V6.H8, V7.H8], (R3)
+	RET

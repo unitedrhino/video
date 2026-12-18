@@ -1,0 +1,98 @@
+//go:build amd64 && !noasm
+
+#include "textflag.h"
+
+// func qpelChromaAVX2(srcX, srcY, dst *uint8, srcStride, w, h, a, b, c, d int)
+TEXT ·qpelChromaAVX2(SB), NOSPLIT, $0-80
+	MOVQ srcX+0(FP), DI
+	MOVQ srcY+8(FP), BX
+	MOVQ dst+16(FP), DX
+	MOVQ srcStride+24(FP), SI
+	MOVQ w+32(FP), CX
+	MOVQ h+40(FP), R8
+	MOVQ a+48(FP), R9
+	MOVQ b+56(FP), R10
+	MOVQ c+64(FP), R11
+	MOVQ d+72(FP), R12
+	VMOVQ R9, X1
+	VMOVQ R10, X2
+	VMOVQ R11, X3
+	VMOVQ R12, X4
+	VPBROADCASTW X1, Y1
+	VPBROADCASTW X2, Y2
+	VPBROADCASTW X3, Y3
+	VPBROADCASTW X4, Y4
+	MOVQ $32, AX
+	VMOVQ AX, X5
+	VPBROADCASTW X5, Y5
+
+rows:
+	CMPQ CX, $8
+	JE row8
+	VMOVD (DI), X0
+	VMOVD (BX), X6
+	VMOVD 1(DI), X7
+	VMOVD 1(BX), X8
+	VPMOVZXBW X0, Y0
+	VPMOVZXBW X6, Y6
+	VPMOVZXBW X7, Y7
+	VPMOVZXBW X8, Y8
+	JMP mix
+row8:
+	VMOVQ (DI), X0
+	VMOVQ (BX), X6
+	VMOVQ 1(DI), X7
+	VMOVQ 1(BX), X8
+	VPMOVZXBW X0, Y0
+	VPMOVZXBW X6, Y6
+	VPMOVZXBW X7, Y7
+	VPMOVZXBW X8, Y8
+
+mix:
+	CMPQ b+56(FP), $0
+	JNE fullMix
+	CMPQ d+72(FP), $0
+	JNE fullMix
+	VPMULLW Y1, Y0, Y0
+	VPMULLW Y3, Y6, Y6
+	VPADDW Y6, Y0, Y0
+	JMP roundMix
+
+fullMix:
+	CMPQ c+64(FP), $0
+	JNE fourMix
+	CMPQ d+72(FP), $0
+	JNE fourMix
+	VPMULLW Y1, Y0, Y0
+	VPMULLW Y2, Y7, Y7
+	VPADDW Y7, Y0, Y0
+	JMP roundMix
+
+fourMix:
+	VPMULLW Y1, Y0, Y0
+	VPMULLW Y2, Y7, Y7
+	VPMULLW Y3, Y6, Y6
+	VPMULLW Y4, Y8, Y8
+	VPADDW Y7, Y0, Y0
+	VPADDW Y6, Y0, Y0
+	VPADDW Y8, Y0, Y0
+
+roundMix:
+	VPADDW Y5, Y0, Y0
+	VPSRAW $6, Y0, Y0
+	VPACKUSWB Y0, Y0, Y0
+	CMPQ CX, $8
+	JE store8
+	VMOVD X0, (DX)
+	JMP next
+store8:
+	VMOVQ X0, (DX)
+
+next:
+	ADDQ SI, DI
+	ADDQ SI, BX
+	ADDQ $16, DX
+	DECQ R8
+	JNZ rows
+	VZEROUPPER
+	RET

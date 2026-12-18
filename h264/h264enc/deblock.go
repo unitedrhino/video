@@ -1,0 +1,523 @@
+package h264enc
+
+import "unsafe"
+
+// deblock.go 去块滤波模块:计算宏块边界滤波强度并对重建图像执行 H.264 环路去块滤波,
+// 对应 minih264e.h 行 5728-6082 的 PLAIN_C 标量滤波内核(byteclip_deblock、deblock_chroma、
+// deblock_luma_v/h 及 _s4 强滤波变体、h264e_deblock_luma/chroma)与行 10332-10513 的
+// 帧级驱动(df_strength、mb_deblock)。
+//
+// 像素访问约定:C 中 pix 指针允许负偏移(pix[-1]、pix[-4*stride] 访问左/上邻居),
+// Go 无指针运算,本模块所有滤波函数以 (buf []uint8, base int) 表达同一指针:
+// buf 为平面缓冲切片(含宏块左侧/上方邻块数据),base 为 C 中 pix 所指像素的线性索引,
+// 负偏移改写为 buf[base-k]。帧边界处会产生越界访问的滤波列/行由强度清零保证不被调用
+// (mb_deblock 对 mbx==0 / mby==0 清零边界强度),与 C 的调用条件完全一致。
+//
+// 强度表布局:deblockParamsT.strength32 在 C 中按 uint8 别名访问(strength[32]),
+// Go 经 deblockStrengthView 以小端字节视图等价实现;字节 0-15 为 4 个垂直边界列
+// (每列 4 字节),字节 16-31 为 4 个水平边界行(每行 4 字节)。
+//
+// 移植裁剪:
+//   - df_strength 的 H264E_SVC_API 分支(SVC intra 层间强度)删除,max_long_term_
+//     reference_frames=0 下无 SVC 路径;
+//   - MB_FLAG_SLICE_START_DEBLOCK_2 仅由多线程分支置位(H264E_MAX_THREADS 已裁剪),
+//     恒为 0,判断保留以对齐 C 语义;
+//   - long-term reference、denoise 与本模块无交集,未引入。
+
+// deblockAlphaOfs 去块 alpha 查表偏移(对应 C ALPHA_OFS,行 7821),默认 0。
+const deblockAlphaOfs = 0
+
+// deblockBetaOfs 去块 beta 查表偏移(对应 C BETA_OFS,行 7822),默认 0。
+const deblockBetaOfs = 0
+
+// mbFlagSliceStartDeblock2 当前宏块为 slice 首 macroblock 的标志
+// (对应 C MB_FLAG_SLICE_START_DEBLOCK_2,行 10327)。
+const mbFlagSliceStartDeblock2 = 2
+
+// deblockAbs 返回 x 的绝对值(对应 C ABS 宏,行 469:((x)>=0?(x):-(x)))。
+func deblockAbs(x int) int {
+	if x >= 0 {
+		return x
+	}
+	return -x
+}
+
+// byteclipDeblock 将滤波结果钳制到 [0,255] 并转为像素(对应 C byteclip_deblock,行 5728-5739)。
+func byteclipDeblock(x int) uint8 {
+	if x > 255 {
+		return 255
+	}
+	if x < 0 {
+		return 0
+	}
+	return uint8(x)
+}
+
+// clipRange 将 src 钳制到 [-range, +range](对应 C clip_range,行 5741-5752)。
+// C 参数名 range 与 Go 关键字冲突,改名 rang,语义不变。
+func clipRange(rang int, src int) int {
+	if src > rang {
+		src = rang
+	}
+	if src < -rang {
+		src = -rang
+	}
+	return src
+}
+
+// deblockStrengthView 返回 strength32 的小端字节视图(32 字节),
+// 对应 C 中把 uint32_t strength32[8] 重新解释为 uint8_t strength[32] 的别名访问。
+// 依赖小端平台语义,与 C 参考实现(x86/ARM 小端)一致;返回切片与 par 共享内存,
+// 写视图即写 strength32。
+func deblockStrengthView(par *deblockParamsT) []byte {
+	return unsafe.Slice((*byte)(unsafe.Pointer(&par.strength32[0])), 32)
+}
+
+// deblockChroma 对一条色度边界(p0|q0)执行 2 像素宽滤波(对应 C deblock_chroma,行 5754-5786)。
+// step 为像素步进:垂直边界调用传 1,水平边界调用传平面行跨度;
+// thr/strength 为该边界的 TC0 与强度值。强度 0 直接返回,strength<4 走常规修正,
+// 否则(=4)用跨边界 4 像素强平均。
+func deblockChroma(buf []uint8, base int, step int, alpha int, beta int, thr int, strength int) {
+	if strength == 0 {
+		return
+	}
+
+	p1 := int(buf[base-2*step])
+	p0 := int(buf[base-1*step])
+	q0 := int(buf[base])
+	q1 := int(buf[base+1*step])
+
+	// 边界平坦性判定:任一差值超阈值则不滤波
+	if deblockAbs(p0-q0) >= alpha || deblockAbs(p1-p0) >= beta || deblockAbs(q1-q0) >= beta {
+		return
+	}
+
+	if strength < 4 {
+		tC := thr + 1
+		delta := (((q0-p0)*4 + (p1 - q1) + 4) >> 3)
+		delta = clipRange(tC, delta)
+		buf[base-1*step] = byteclipDeblock(p0 + delta)
+		buf[base] = byteclipDeblock(q0 - delta)
+	} else {
+		buf[base-1*step] = uint8((2*p1 + p0 + q1 + 2) >> 2)
+		buf[base] = uint8((2*q1 + q0 + p1 + 2) >> 2)
+	}
+}
+
+// deblockLumaV 对 4 个垂直边界列执行常规强度滤波(对应 C deblock_luma_v,行 5788-5837)。
+// base 为边界首列首像素索引,pthr/pstr 为 4 列各自的 TC0 与强度;
+// 每列向下处理 4 行。强度为 0 的列整列跳过(C 中直接前进 4 行)。
+// (abs(...)-thr) 连位与判负的技巧等价于三个平坦性条件同时成立,按位保真翻译。
+// sp/sq 为 (ap-beta)>>31 的符号掩码(ap<beta 时为 -1),用于旁路 p2/q2 修正项。
+func deblockLumaV(buf []uint8, base int, stride int, alpha int, beta int, pthr []uint8, pstr []uint8) {
+	for i := 0; i < 4; i++ {
+		if pstr[i] != 0 {
+			thr := int(pthr[i])
+			for cloop := 4; cloop != 0; cloop-- {
+				p1 := int(buf[base-2])
+				p0 := int(buf[base-1])
+				q0 := int(buf[base])
+				q1 := int(buf[base+1])
+
+				if ((deblockAbs(p0-q0) - alpha) & (deblockAbs(p1-p0) - beta) & (deblockAbs(q1-q0) - beta)) < 0 {
+					p2 := int(buf[base-3])
+					q2 := int(buf[base+2])
+					ap := deblockAbs(p2 - p0)
+					aq := deblockAbs(q2 - q0)
+					delta := (((q0-p0)*4 + (p1 - q1) + 4) >> 3)
+
+					sp := (ap - beta) >> 31
+					sq := (aq - beta) >> 31
+					d2 := (((p2 + ((p0 + q0 + 1) >> 1)) >> 1) - p1) & sp
+					d2 = clipRange(thr, d2)
+					buf[base-2] = uint8(p1 + d2)
+					d2 = (((q2 + ((p0 + q0 + 1) >> 1)) >> 1) - q1) & sq
+					d2 = clipRange(thr, d2)
+					buf[base+1] = uint8(q1 + d2)
+					tC := thr - sp - sq
+					delta = clipRange(tC, delta)
+					buf[base-1] = byteclipDeblock(p0 + delta)
+					buf[base] = byteclipDeblock(q0 - delta)
+				}
+				base += stride
+			}
+		} else {
+			base += 4 * stride
+		}
+	}
+}
+
+// deblockLumaHS4 对水平边界行执行强滤波模式 #4(对应 C deblock_luma_h_s4,行 5839-5888)。
+// 整行 16 列逐列处理,列推进 base++。两侧 ap/aq<beta 且边界差足够小时
+// 连带修正 p2/p3、q2/q3;short_p/short_q 的累加展开式与 C 逐项一致
+// (等价于标准 8 抽头平均 (2p3+3p2+p1+p0+q0+4)>>3 等,保留 C 的合并写法)。
+func deblockLumaHS4(buf []uint8, base int, stride int, alpha int, beta int) {
+	for cloop := 16; cloop != 0; cloop-- {
+		p1 := int(buf[base-2*stride])
+		p0 := int(buf[base-1*stride])
+		q0 := int(buf[base])
+		q1 := int(buf[base+1*stride])
+		absP0Q0 := deblockAbs(p0 - q0)
+		absP1P0 := deblockAbs(p1 - p0)
+		absQ1Q0 := deblockAbs(q1 - q0)
+		if absP0Q0 < alpha && absP1P0 < beta && absQ1Q0 < beta {
+			shortP := (2*p1 + p0 + q1 + 2)
+			shortQ := (2*q1 + q0 + p1 + 2)
+
+			if absP0Q0 < ((alpha >> 2) + 2) {
+				p2 := int(buf[base-3*stride])
+				q2 := int(buf[base+2*stride])
+				ap := deblockAbs(p2 - p0)
+				aq := deblockAbs(q2 - q0)
+				if ap < beta {
+					t := p2 + p1 + p0 + q0 + 2
+					p3 := int(buf[base-4*stride])
+					shortP += t - p1 + q0
+					shortP >>= 1
+					buf[base-2*stride] = uint8(t >> 2)
+					buf[base-3*stride] = uint8((2*p3 + 2*p2 + t + 2) >> 3)
+				}
+				if aq < beta {
+					t := q2 + q1 + p0 + q0 + 2
+					q3 := int(buf[base+3*stride])
+					shortQ += (t - q1 + p0)
+					shortQ >>= 1
+					buf[base+1*stride] = uint8(t >> 2)
+					buf[base+2*stride] = uint8((2*q3 + 2*q2 + t + 2) >> 3)
+				}
+			}
+			buf[base-1*stride] = uint8(shortP >> 2)
+			buf[base] = uint8(shortQ >> 2)
+		}
+		base++
+	}
+}
+
+// deblockLumaVS4 对垂直边界列执行强滤波模式 #4(对应 C deblock_luma_v_s4,行 5890-5931)。
+// 整列 16 行逐行处理,行推进 base+=stride;p/q 两侧独立判定,ap/aq<beta 时
+// 滤波扩展到 p2/p3、q2/q3,否则仅修正紧邻边界的一像素。
+func deblockLumaVS4(buf []uint8, base int, stride int, alpha int, beta int) {
+	for cloop := 16; cloop != 0; cloop-- {
+		p2 := int(buf[base-3])
+		p1 := int(buf[base-2])
+		p0 := int(buf[base-1])
+		q0 := int(buf[base])
+		q1 := int(buf[base+1])
+		q2 := int(buf[base+2])
+		if deblockAbs(p0-q0) < alpha && deblockAbs(p1-p0) < beta && deblockAbs(q1-q0) < beta {
+			ap := deblockAbs(p2 - p0)
+			aq := deblockAbs(q2 - q0)
+
+			if ap < beta && deblockAbs(p0-q0) < ((alpha>>2)+2) {
+				p3 := int(buf[base-4])
+				buf[base-1] = uint8((p2 + 2*p1 + 2*p0 + 2*q0 + q1 + 4) >> 3)
+				buf[base-2] = uint8((p2 + p1 + p0 + q0 + 2) >> 2)
+				buf[base-3] = uint8((2*p3 + 3*p2 + p1 + p0 + q0 + 4) >> 3)
+			} else {
+				buf[base-1] = uint8((2*p1 + p0 + q1 + 2) >> 2)
+			}
+
+			if aq < beta && deblockAbs(p0-q0) < ((alpha>>2)+2) {
+				q3 := int(buf[base+3])
+				buf[base] = uint8((q2 + 2*q1 + 2*q0 + 2*p0 + p1 + 4) >> 3)
+				buf[base+1] = uint8((q2 + q1 + p0 + q0 + 2) >> 2)
+				buf[base+2] = uint8((2*q3 + 3*q2 + q1 + q0 + p0 + 4) >> 3)
+			} else {
+				buf[base] = uint8((2*q1 + q0 + p1 + 2) >> 2)
+			}
+		}
+		base += stride
+	}
+}
+
+// deblockLumaH 对 4 个水平边界行执行常规强度滤波(对应 C deblock_luma_h,行 5933-5984)。
+// base 为边界首行首像素索引,pthr/pstr 为 4 行各自的 TC0 与强度;每行向右处理 4 列,
+// 列推进 base++。与 deblockLumaV 同构,仅像素步进方向不同(sp/sq 计算顺序与 C 一致)。
+func deblockLumaH(buf []uint8, base int, stride int, alpha int, beta int, pthr []uint8, pstr []uint8) {
+	for i := 0; i < 4; i++ {
+		if pstr[i] != 0 {
+			thr := int(pthr[i])
+			for cloop := 4; cloop != 0; cloop-- {
+				p1 := int(buf[base-2*stride])
+				p0 := int(buf[base-1*stride])
+				q0 := int(buf[base])
+				q1 := int(buf[base+1*stride])
+
+				if ((deblockAbs(p0-q0) - alpha) & (deblockAbs(p1-p0) - beta) & (deblockAbs(q1-q0) - beta)) < 0 {
+					p2 := int(buf[base-3*stride])
+					q2 := int(buf[base+2*stride])
+					ap := deblockAbs(p2 - p0)
+					aq := deblockAbs(q2 - q0)
+					delta := (((q0-p0)*4 + (p1 - q1) + 4) >> 3)
+
+					sp := (ap - beta) >> 31
+					d2 := (((p2 + ((p0 + q0 + 1) >> 1)) >> 1) - p1) & sp
+					d2 = clipRange(thr, d2)
+					buf[base-2*stride] = uint8(p1 + d2)
+
+					sq := (aq - beta) >> 31
+					d2 = (((q2 + ((p0 + q0 + 1) >> 1)) >> 1) - q1) & sq
+					d2 = clipRange(thr, d2)
+					buf[base+1*stride] = uint8(q1 + d2)
+
+					tC := thr - sp - sq
+					delta = clipRange(tC, delta)
+
+					buf[base-1*stride] = byteclipDeblock(p0 + delta)
+					buf[base] = byteclipDeblock(q0 - delta)
+				}
+				base++
+			}
+		} else {
+			base += 4
+		}
+	}
+}
+
+// deblockChromaV 对 8x8 色度块的垂直中缝滤波(对应 C deblock_chroma_v,行 5986-5994)。
+// 逐行调用 deblockChroma(step=1),行推进 base+=stride;
+// thr/str 按行号 i>>1 索引,即上下两个 4 行段共用一组参数。
+func deblockChromaV(buf []uint8, base int, stride int, a int, b int, thr []uint8, str []uint8) {
+	for i := 0; i < 8; i++ {
+		deblockChroma(buf, base, 1, a, b, int(thr[i>>1]), int(str[i>>1]))
+		base += stride
+	}
+}
+
+// deblockChromaH 对 8x8 色度块的水平中缝滤波(对应 C deblock_chroma_h,行 5996-6004)。
+// 逐列调用 deblockChroma(step=stride),列推进 base++;
+// thr/str 按列号 i>>1 索引,即左右两个 4 列段共用一组参数。
+func deblockChromaH(buf []uint8, base int, stride int, a int, b int, thr []uint8, str []uint8) {
+	for i := 0; i < 8; i++ {
+		deblockChroma(buf, base, stride, a, b, int(thr[i>>1]), int(str[i>>1]))
+		base++
+	}
+}
+
+// h264eDeblockChroma 按 deblockParamsT 对一个宏块的色度平面执行去块滤波
+// (对应 C h264e_deblock_chroma,行 6006-6040)。base 为当前宏块色度起点索引
+// (对应 C 的 pix 指针)。垂直中缝在 luma 列 0/8 对应的 chroma 列 0/4,
+// 分别使用 alpha[0]/alpha[1] 与 strength32 第 0/2 组;水平中缝在 chroma 行 0/4,
+// 使用 alpha[2]/alpha[3] 与 strength32 第 4/6 组(水平组从字节 16 起算)。
+func h264eDeblockChroma(buf []uint8, stride int, par *deblockParamsT, base int) {
+	strength := deblockStrengthView(par)
+	a := int(par.alpha[0])
+	b := int(par.beta[0])
+	for x := 0; x < 16; x += 8 {
+		str := par.strength32[x>>2]
+		if str != 0 && a != 0 {
+			deblockChromaV(buf, base+(x>>1), stride, a, b, par.tc0[x:x+8], strength[x:x+8])
+		}
+		a = int(par.alpha[1])
+		b = int(par.beta[1])
+	}
+	a = int(par.alpha[2])
+	b = int(par.beta[2])
+	for y := 0; y < 16; y += 8 {
+		// C 按字节视图读 *(uint32_t*)&strength[16+y],y=8 时为字节 24-27;
+		// 不能按 strength32 数组下标换算,中缝组在布局中不相邻
+		str := uint32(strength[16+y]) | uint32(strength[17+y])<<8 | uint32(strength[18+y])<<16 | uint32(strength[19+y])<<24
+		if str != 0 && a != 0 {
+			deblockChromaH(buf, base, stride, a, b, par.tc0[16+y:16+y+8], strength[16+y:16+y+8])
+		}
+		base += 4 * stride
+		a = int(par.alpha[3])
+		b = int(par.beta[3])
+	}
+}
+
+// h264eDeblockLuma 按 deblockParamsT 对一个宏块的亮度平面执行去块滤波
+// (对应 C h264e_deblock_luma,行 6042-6082)。base 为当前宏块亮度起点索引
+// (对应 C 的 pix 指针)。4 个垂直边界列分别使用 alpha[0]/alpha[1] 与 strength32[0..3],
+// 4 个水平边界行使用 alpha[2]/alpha[3] 与 strength32[4..7](字节 16 起);
+// 边界 4 字节强度全为 4 时走 s4 强滤波,否则非零强度且 alpha 非零时走常规滤波。
+func h264eDeblockLuma(buf []uint8, stride int, par *deblockParamsT, base int) {
+	strength := deblockStrengthView(par)
+	a := int(par.alpha[0])
+	b := int(par.beta[0])
+	for x := 0; x < 16; x += 4 {
+		str := par.strength32[x>>2]
+		// C 中 (uint8_t)str == 4:小端下取打包值低字节,即该列首字节强度为 4
+		if uint8(str) == 4 {
+			deblockLumaVS4(buf, base+x, stride, a, b)
+		} else if str != 0 && a != 0 {
+			deblockLumaV(buf, base+x, stride, a, b, par.tc0[x:x+4], strength[x:x+4])
+		}
+		a = int(par.alpha[1])
+		b = int(par.beta[1])
+	}
+	a = int(par.alpha[2])
+	b = int(par.beta[2])
+	for y := 0; y < 16; y += 4 {
+		str := par.strength32[4+(y>>2)]
+		if uint8(str) == 4 {
+			deblockLumaHS4(buf, base, stride, a, b)
+		} else if str != 0 && a != 0 {
+			deblockLumaH(buf, base, stride, a, b, par.tc0[16+y:16+y+4], strength[16+y:16+y+4])
+		}
+		a = int(par.alpha[3])
+		b = int(par.beta[3])
+		base += 4 * stride
+	}
+}
+
+// dfStrength 计算当前宏块 4 列 + 4 行边界的去块强度
+// (对应 C df_strength,行 10332-10434;SVC 分支裁剪,IntraBLFlag 参数随之移除)。
+// strength 为 32 字节强度表(deblockStrengthView 视图),写入即同步 strength32。
+// 强度来源:帧间宏块按 nzflag 非零位图(优先,强度 2)与边界两侧 MV 差异(强度 1)判定;
+// 帧内宏块内部边界强度 3,与帧内邻块的边界强度 4。
+// nzflag 为 24 位位图描述当前宏块及其邻域 4x4 块非零系数分布,内循环每次右移一位,
+// 每列/行处理完后额外右移一位(位图行宽 5,实际使用 4);mv 为 df_mv 游标,同样
+// 内循环 +1、外循环 +1(5 宽阵列换行)。sv 写垂直列(字节步进 4,外循环回退 15 净 +1),
+// sh 写水平行(步进 1)。
+func dfStrength(df *deblockFilterT, mbType int, mbx int, strength []uint8) {
+	flag := int(df.nzflag)
+	// 保存当前宏块的 nz 高 4 位作为上邻标志,供下一行宏块更新 nzflag 使用
+	df.dfNzflag[mbx] = uint8(flag >> 20)
+
+	if mbType < 5 {
+		sv := 0  // 垂直边界写偏移(C 指针 sv)
+		sh := 16 // 水平边界写偏移(C 指针 sh)
+		mv := 0  // df.dfMv 游标(C 指针 mv)
+		for ccloop := 4; ccloop != 0; ccloop-- {
+			for cloop := 4; cloop != 0; cloop-- {
+				v := 0
+				if flag&(3<<4) != 0 { // 下邻 4x4 块含非零系数
+					v = 2
+				} else if mvDiffers3(df.dfMv[mv+4], df.dfMv[mv+5]) {
+					// 垂直边界两侧(下两格)MV 分量差 >3
+					v = 1
+				}
+				strength[sv] = uint8(v)
+				sv += 4
+
+				v = 0
+				if flag&33 != 0 { // 位 0(当前格)或位 5(右下格)含非零系数
+					v = 2
+				} else if mvDiffers3(df.dfMv[mv], df.dfMv[mv+5]) {
+					// 水平边界两侧(当前格与右下格)MV 分量差 >3
+					v = 1
+				}
+				strength[sh] = uint8(v)
+				sh++
+
+				flag >>= 1
+				mv++
+			}
+			flag >>= 1
+			sv -= 15
+			mv++
+		}
+	} else {
+		// 帧内:去块模式 #3,内部 3 列与内部 3 行强度全 3
+		// (对应 C 对 strength32[1..3] 与 strength32[5..7] 写 0x03030303);
+		// 左列与顶行由下方邻块类型条件覆盖
+		for k := 4; k < 16; k++ {
+			strength[k] = 3
+		}
+		for k := 20; k < 32; k++ {
+			strength[k] = 3
+		}
+	}
+	// 左邻或当前宏块为帧内 → 左列用强滤波模式 #4(对应 C strength32[0]=0x04040404)。
+	// mbx==0 时 C 为投机读 df->mb_type[-1],Go 跳过读取:该值仅影响 strength32[0],
+	// 而 mb_deblock 在 mbx==0 时会将其清零,行为一致
+	if mbType >= 5 || (mbx > 0 && df.mbType[mbx-1] >= 5) {
+		for k := 0; k < 4; k++ {
+			strength[k] = 4
+		}
+	}
+	// 上邻或当前宏块为帧内 → 顶行用强滤波模式 #4(对应 C strength32[4]=0x04040404)
+	if mbType >= 5 || df.mbType[mbx] >= 5 {
+		for k := 16; k < 20; k++ {
+			strength[k] = 4
+		}
+	}
+	df.mbType[mbx] = int8(mbType)
+}
+
+// mbDeblock 对当前宏块执行亮度 + 色度去块滤波(对应 C mb_deblock,行 10439-10513)。
+// df 为帧级滤波上下文,mbType 为当前宏块类型,qpThis 为当前宏块 QP,
+// mbx/mby 为当前重建平面内的宏块坐标,mbyuv 为重建图像平面组,intraBLFlag 为 slice 起始标志
+// (多线程裁剪后恒 0,保留参数以对齐 C 调用形态)。
+//
+// 平面切片约定:C 版 mbyuv->yuv[i] 是随宏块推进的指针,Go 版约定 yuv[i] 为平面
+// 初始基点切片(不推进),本函数按 (mbx,mby) 计算当前宏块起点偏移 lumaBase/chromaBase,
+// 与 C 指针指向同一像素。
+//
+// 主循环两轮:第一轮计算亮度参数并滤波,随后 QP 经 qpy2qpc 映射为色度 QP;
+// 第二轮复算色度参数并滤波后退出。alpha/beta 取边界两侧 QP 均值(或当前 QP)
+// 查 aTc0B 表,tc0 按各边界强度查同表(lut[0] 复用为 alpha、lut[4] 复用为 beta,
+// 强度 0/4 的 tc0 位置为死值,不会被滤波路径读取)。
+func mbDeblock(df *deblockFilterT, mbType int, qpThis int, mbx int, mby int, mbyuv *IoYuv, intraBLFlag int) {
+	var par deblockParamsT
+	strength := deblockStrengthView(&par)
+
+	dfStrength(df, mbType, mbx, strength)
+	if mbx == 0 || (intraBLFlag&mbFlagSliceStartDeblock2) != 0 {
+		par.strength32[0] = 0 // 帧左边界 / slice 首宏块:左边界无邻块,不滤波
+	}
+	if mby == 0 {
+		par.strength32[4] = 0 // 帧顶或 slice 首行:上边界无可滤波邻块
+	}
+
+	qpTop := int(df.dfQP[mbx])
+	qpLeft := 0
+	if mbx > 0 {
+		// C 为投机读 df_qp[-1];读值仅在 strength32[0]!=0(mbx>0 已保证)时使用
+		qpLeft = int(df.dfQP[mbx-1])
+	}
+	df.dfQP[mbx] = uint8(qpThis)
+
+	// 当前宏块起点偏移,对应 C 中已推进的 mbyuv->yuv[0] 指针
+	lumaBase := mby*16*mbyuv.Stride[0] + mbx*16
+
+	for cr := 0; ; cr++ {
+		var lut *[5]uint8
+		if par.strength32[0] != 0 {
+			qp := (qpLeft + qpThis + 1) >> 1
+			lut = &aTc0B[qp-10+deblockAlphaOfs]
+			par.alpha[0] = lut[0]
+			par.beta[0] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+			for i := 0; i < 4; i++ {
+				par.tc0[i] = lut[strength[i]]
+			}
+		}
+		if par.strength32[4] != 0 {
+			qp := (qpTop + qpThis + 1) >> 1
+			lut = &aTc0B[qp-10+deblockAlphaOfs]
+			par.alpha[2] = lut[0]
+			par.beta[2] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+			for i := 0; i < 4; i++ {
+				par.tc0[16+i] = lut[strength[16+i]]
+			}
+		}
+
+		lut = &aTc0B[qpThis-10+deblockAlphaOfs]
+		par.alpha[1] = lut[0]
+		par.alpha[3] = lut[0]
+		par.beta[1] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+		par.beta[3] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+		for i := 4; i < 16; i++ {
+			par.tc0[i] = lut[strength[i]]
+			par.tc0[16+i] = lut[strength[16+i]]
+		}
+		if cr != 0 {
+			// 色度轮:第 3 组 tc0 复制到第 2 组(C 注释:need only for OMX,
+			// 色度中缝实际读取的是第 1/3 组,复制仅影响 OMX 兼容视图)
+			copy(par.tc0[4:8], par.tc0[8:12])
+			copy(par.tc0[20:24], par.tc0[24:28])
+			for i := 2; i != 0; i-- {
+				// 色度宏块 8x8:起点偏移按行宽 8 计算
+				chromaBase := mby*8*mbyuv.Stride[i] + mbx*8
+				h264eDeblockChroma(mbyuv.Yuv[i], mbyuv.Stride[i], &par, chromaBase)
+			}
+			break
+		}
+		h264eDeblockLuma(mbyuv.Yuv[0], mbyuv.Stride[0], &par, lumaBase)
+
+		qpThis = int(qpy2qpc[qpThis+rcDqpChroma])
+		qpLeft = int(qpy2qpc[qpLeft+rcDqpChroma])
+		qpTop = int(qpy2qpc[qpTop+rcDqpChroma])
+	}
+}

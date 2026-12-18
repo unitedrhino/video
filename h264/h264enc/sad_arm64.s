@@ -1,0 +1,75 @@
+//go:build arm64 && !noasm
+
+// 文件说明：NEON SAD，每128行做一次宽化归约，避免逐行横向求和及半字溢出。
+#include "textflag.h"
+
+#define UABD16B WORD $0x6e217400
+#define UABD8B WORD $0x2e217400
+#define UADALP16B WORD $0x6e206802
+#define UADALP8B WORD $0x2e206802
+#define UADDLV8H WORD $0x6e703843
+#define UADDLV4H WORD $0x2e703843
+
+TEXT ·sadBlockAsm(SB), NOSPLIT, $0-48
+	MOVD a+0(FP), R0
+	MOVD aStride+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD bStride+24(FP), R3
+	MOVD h+32(FP), R4
+	MOVD ZR, R5
+	CMP $0, R4
+	BLE done16
+chunk16:
+	VEOR V2.B16, V2.B16, V2.B16
+	MOVD $128, R7
+	CMP R7, R4
+	CSEL LT, R4, R7, R7
+	SUB R7, R4
+loop16:
+	VLD1 (R0), [V0.B16]
+	VLD1 (R2), [V1.B16]
+	UABD16B
+	UADALP16B
+	ADD R1, R0
+	ADD R3, R2
+	SUB $1, R7
+	CBNZ R7, loop16
+	UADDLV8H
+	VMOV V3.S[0], R6
+	ADD R6, R5
+	CBNZ R4, chunk16
+done16:
+	MOVD R5, ret+40(FP)
+	RET
+
+TEXT ·sadBlock8Asm(SB), NOSPLIT, $0-48
+	MOVD a+0(FP), R0
+	MOVD aStride+8(FP), R1
+	MOVD b+16(FP), R2
+	MOVD bStride+24(FP), R3
+	MOVD h+32(FP), R4
+	MOVD ZR, R5
+	CMP $0, R4
+	BLE done8
+chunk8:
+	VEOR V2.B16, V2.B16, V2.B16
+	MOVD $128, R7
+	CMP R7, R4
+	CSEL LT, R4, R7, R7
+	SUB R7, R4
+loop8:
+	VLD1 (R0), [V0.B8]
+	VLD1 (R2), [V1.B8]
+	UABD8B
+	UADALP8B
+	ADD R1, R0
+	ADD R3, R2
+	SUB $1, R7
+	CBNZ R7, loop8
+	UADDLV4H
+	VMOV V3.S[0], R6
+	ADD R6, R5
+	CBNZ R4, chunk8
+done8:
+	MOVD R5, ret+40(FP)
+	RET
