@@ -335,10 +335,11 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 	entry := lastScanTable[b.log2Size-2][scanIdx][lastY<<uint(b.log2Size)+lastX]
 	lastSubBlock, lastScanPos := int(entry.sb), int(entry.pos)
 
-	var (
-		csbf [8 * 8]bool
-		st   residualState
-	)
+	// csbf 位图：位 (yS<<3)+xS 置位表示对应子块显著；sbWidth≤8 保证索引
+	// 不越界，位运算替代 bool 数组的每次边界检查与内存读写。
+	var csbfMask uint64
+
+	var st residualState
 
 	sbWidth := 1 << sbLog2
 
@@ -346,15 +347,16 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 		sb := sbScan[i]
 		xS, yS := int(sb.x), int(sb.y)
 
+		sbBit := uint64(1) << uint((yS<<3)+xS)
 		inferSbDcSig := false
 
 		if i < lastSubBlock && i > 0 {
 			ctx := 0
-			if xS+1 < sbWidth && csbf[yS*sbWidth+xS+1] {
+			if xS+1 < sbWidth && csbfMask&(uint64(1)<<uint((yS<<3)+xS+1)) != 0 {
 				ctx++
 			}
 
-			if yS+1 < sbWidth && csbf[(yS+1)*sbWidth+xS] {
+			if yS+1 < sbWidth && csbfMask&(uint64(1)<<uint(((yS+1)<<3)+xS)) != 0 {
 				ctx++
 			}
 
@@ -363,22 +365,24 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 				base += 2
 			}
 
-			csbf[yS*sbWidth+xS] = c.decodeBin(base+min(ctx, 1)) != 0
+			if c.decodeBin(base+min(ctx, 1)) != 0 {
+				csbfMask |= sbBit
+			}
 			inferSbDcSig = true
 		} else {
-			csbf[yS*sbWidth+xS] = true
+			csbfMask |= sbBit
 		}
 
-		if !csbf[yS*sbWidth+xS] {
+		if csbfMask&sbBit == 0 {
 			continue
 		}
 
 		prevCsbf := 0
-		if xS+1 < sbWidth && csbf[yS*sbWidth+xS+1] {
+		if xS+1 < sbWidth && csbfMask&(uint64(1)<<uint((yS<<3)+xS+1)) != 0 {
 			prevCsbf++
 		}
 
-		if yS+1 < sbWidth && csbf[(yS+1)*sbWidth+xS] {
+		if yS+1 < sbWidth && csbfMask&(uint64(1)<<uint(((yS+1)<<3)+xS)) != 0 {
 			prevCsbf += 2
 		}
 
@@ -396,25 +400,30 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 		// 9.3.4.2.5 varies with the coefficient only through its place inside
 		// the sub-block; everything else is fixed for the whole of it.
 		sigSet := newSigCtxSet(xS, yS, b.log2Size, b.cIdx, scanIdx, prevCsbf, flatCtx)
-		var ctxScan [numSbCoeff]int
+		// 每子块一次性把 16 个扫描位的上下文偏移折叠成状态指针差，替代
+		// 每 bin 的 ctxScan[k] 边界检查与加法。
+		var ctxScanPtr [numSbCoeff]*uint8
 		switch {
 		case sigSet.flat:
-			for k := range ctxScan {
-				ctxScan[k] = sigSet.base
+			p0 := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxSignificantCoeffFlag+sigSet.base))
+			for k := range ctxScanPtr {
+				ctxScanPtr[k] = p0
 			}
 		case sigSet.is4x4:
 			tbl := &sigCtxScan4x4[scanIdx]
-			for k := range ctxScan {
-				ctxScan[k] = sigSet.small + int(tbl[k])
+			p0 := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxSignificantCoeffFlag+sigSet.small))
+			for k := range ctxScanPtr {
+				ctxScanPtr[k] = (*uint8)(unsafe.Add(unsafe.Pointer(p0), tbl[k]))
 			}
 		default:
 			tbl := &sigCtxScan[scanIdx][sigSet.prevCsbf]
-			for k := range ctxScan {
-				ctxScan[k] = sigSet.base + int(tbl[k])
+			p0 := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxSignificantCoeffFlag+sigSet.base))
+			for k := range ctxScanPtr {
+				ctxScanPtr[k] = (*uint8)(unsafe.Add(unsafe.Pointer(p0), tbl[k]))
 			}
 			if sigSet.sbDC {
 				// 三种扫描序的 k=0 均为 (0,0)。
-				ctxScan[0] = sigSet.dc
+				ctxScanPtr[0] = (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxSignificantCoeffFlag+sigSet.dc))
 			}
 		}
 
@@ -428,7 +437,7 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 				continue
 			}
 
-			sp := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxSignificantCoeffFlag+ctxScan[k]))
+			sp := ctxScanPtr[k]
 			s := *sp
 			next := binNext[crng>>6&3][s]
 			lps := next & 0xff
@@ -483,6 +492,7 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 ) {
 	xS, yS := int(sb.x), int(sb.y)
 
+	// 子块扫描表按 16 项定长指针化访问，消除每系数切片边界检查。
 	coeffScan := (*[numSbCoeff]scanPos)(unsafe.Pointer(unsafe.SliceData(scanOrder[2][scanIdx])))
 
 	ctxSet := 0
@@ -520,9 +530,8 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 	firstSig, lastSig := bits.TrailingZeros16(sigBits), 15-bits.LeadingZeros16(sigBits)
 	lastGreater1 := -1
 
-	// greater1 的判定按扫描逆序逐个编码；Reverse16 后逐位弹出得到从高
-	// 到低的扫描位：reversed 位 j 对应原位 15-j，故 k = 15-TZ。判定结果
-	// 存入 g1Bits 第 j 位（j 为处理序），读取端按同一顺序弹出。
+	// greater1 判定与等级回读共用一次降序遍历：判定结果即时落入 g1Bits
+	// 第 j 位（j 为处理序），回读端按同一顺序弹出。
 	var g1Bits uint16
 
 	numGreater1 := 0
@@ -533,15 +542,15 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 	}
 
 	low, crng := c.low, c.rng
+	state0 := unsafe.Pointer(&c.state[0])
 	for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
 		if numGreater1 >= 8 {
 			break
 		}
 		k := 15 - bits.TrailingZeros16(r)
 
-		ctx := ctxBase + min(3, greater1Ctx)
-
-		sp := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxCoeffAbsLevelGreater1Flag+ctx))
+		sp := (*uint8)(unsafe.Add(state0,
+			uintptr(ctxCoeffAbsLevelGreater1Flag+ctxBase+min(3, greater1Ctx))))
 		s := *sp
 		next := binNext[crng>>6&3][s]
 		lps := next & 0xff
@@ -597,7 +606,7 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 	// 落在最高位；读取端按 popcount 对齐取位，与旧数组的按 k 索引等价。
 	var signBits uint16
 
-	if sigBits != 0 {
+	{
 		low, rngBits := c.low, c.rng<<(cabacBits+1)
 		for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
 			k := 15 - bits.TrailingZeros16(r)
@@ -629,6 +638,12 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 	}
 
 	rng := s.coeffRange(b.cIdx)
+
+	// coef 写回地址定长指针化：xS<<2/yS<<2 加上扫描位偏移一次算好，
+	// 循环内只做指针加法，消除 coef[yC*n+xC] 的乘法与边界检查。
+	coefBase := unsafe.Pointer(unsafe.SliceData(coef))
+	rowStride := uintptr(n)
+	colBase := uintptr(xS<<2) + uintptr(yS<<2)*rowStride
 
 	numSig := 0
 
@@ -690,8 +705,8 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 		}
 
 		pos := &coeffScan[k]
-		xC, yC := xS<<2+int(pos.x), yS<<2+int(pos.y)
-		coef[yC*n+xC] = level
+		*(*int32)(unsafe.Add(coefBase,
+			(colBase+uintptr(pos.y)*rowStride+uintptr(pos.x))*4)) = level
 
 		numSig++
 	}
