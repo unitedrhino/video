@@ -37,63 +37,58 @@ lower:
 	RET
 
 // skipLumaSADQuadAsm 单遍处理四个 8×8 象限:每轮读上半块第 2k/2k+1 行与
-// 下半块第 2k+8/2k+9 行(相距 8 行),PSADBW 得 {左半和, 右半和} 双 lane;
-// 低 lane 累加左象限、高 lane 提取后累加右象限;行指针每轮推进 2 行距。
-// 输出顺序左上、右上、左下、右下与原版一致;数值与逐象限两轮循环一致。
+// 下半块第 2k+8/2k+9 行(相距 8 行),PSADBW 得 {左半和, 右半和} 双 lane。
+// 奇偶行分别累进独立累加器,直接 PADDQ 不做 16 位合并(每 lane ≤ 8*2040
+// 无溢出),省去逐轮 PADDW 与 PUNPCKHQDQ,提高 PSADBW 链的并行度;
+// 收尾把奇偶累加器合并。输出顺序左上、右上、左下、右下与原版一致。
 TEXT ·skipLumaSADQuadAsm(SB), NOSPLIT, $0-40
 	MOVQ a+0(FP), SI
 	MOVQ b+8(FP), DI
 	MOVQ aStride+16(FP), DX
 	MOVQ bStride+24(FP), R8
 	MOVQ sad+32(FP), BX
-	PXOR X0, X0                       // 上半:{左象限和, 右象限和}
-	PXOR X3, X3                       // 下半同上
-	PXOR X4, X4                       // 右上累加
-	PXOR X5, X5                       // 右下累加
-	MOVQ $4, CX                       // 4 轮 × 每轮每半块 2 行
+	PXOR X0, X0                       // 上半偶数行 {左, 右}
+	PXOR X1, X1                       // 上半奇数行
+	PXOR X3, X3                       // 下半偶数行
+	PXOR X4, X4                       // 下半奇数行
+	MOVQ $4, CX                       // 4 轮 × 每半块 2 行
 	MOVQ DX, R10
 	SHLQ $3, R10                      // R10 = 8×aStride(上→下行距)
 	MOVQ R8, R11
 	SHLQ $3, R11                      // R11 = 8×bStride
 quad_loop:
-	MOVOU (SI), X1                    // 上半块第 2k 行
-	MOVOU (DI), X2
-	PSADBW X2, X1                     // {左8和, 右8和}
-	MOVOU (SI)(DX*1), X6              // 上半块第 2k+1 行
-	MOVOU (DI)(R8*1), X7
-	PSADBW X7, X6
-	PADDW X6, X1                      // 两行合并(16 位 lane,≤ 4080 不溢出)
-	PADDQ X1, X0                      // 左上低 lane 累加
-	MOVOU X1, X9
-	PUNPCKHQDQ X9, X9                 // 提取右上 lane
-	PADDQ X9, X4
-	MOVQ R10, R12
-	ADDQ SI, R12                      // R12 = 下半块第 2k+8 行
-	MOVOU (R12), X1
-	MOVOU (DI)(R11*1), X2
-	PSADBW X2, X1
-	MOVQ R12, AX
-	ADDQ DX, AX                       // AX = 下半块第 2k+9 行
-	MOVOU (AX), X6
-	MOVQ R11, R13
-	ADDQ DI, R13                      // R13 = 下半块 B 侧 2k+8 行
-	MOVQ R13, AX
-	ADDQ R8, AX
-	MOVOU (AX), X7                    // 下半块第 2k+9 行 B
-	PSADBW X7, X6
-	PADDW X6, X1
-	PADDQ X1, X3                      // 左下低 lane 累加
-	MOVOU X1, X9
-	PUNPCKHQDQ X9, X9
-	PADDQ X9, X5
+	MOVOU (SI), X5                    // 上半块第 2k 行
+	MOVOU (DI), X6
+	PSADBW X6, X5                     // {左8和, 右8和}
+	PADDQ X5, X0
+	MOVOU (SI)(DX*1), X5              // 上半块第 2k+1 行
+	MOVOU (DI)(R8*1), X6
+	PSADBW X6, X5
+	PADDQ X5, X1
+	LEAQ (SI)(R10*1), R12             // 下半块第 2k+8 行
+	LEAQ (DI)(R11*1), R13
+	MOVOU (R12), X5
+	MOVOU (R13), X6
+	PSADBW X6, X5
+	PADDQ X5, X3
+	MOVOU (R12)(DX*1), X5             // 下半块第 2k+9 行
+	MOVOU (R13)(R8*1), X6
+	PSADBW X6, X5
+	PADDQ X5, X4
 	ADDQ DX, SI                       // 净推进 2 行距(2k → 2k+2)
 	ADDQ DX, SI
 	ADDQ R8, DI
 	ADDQ R8, DI
 	DECQ CX
 	JNZ quad_loop
+	PADDQ X1, X0                      // 合并上半奇偶:{左上, 右上}
+	PADDQ X4, X3                      // 合并下半奇偶:{左下, 右下}
 	MOVQ X0, (BX)                     // sad[0]=左上
-	MOVQ X4, 8(BX)                    // sad[1]=右上
+	MOVOU X0, X5
+	PUNPCKHQDQ X5, X5                 // 右上 lane 移入低位
+	MOVQ X5, 8(BX)                    // sad[1]=右上
 	MOVQ X3, 16(BX)                   // sad[2]=左下
+	MOVOU X3, X5
+	PUNPCKHQDQ X5, X5
 	MOVQ X5, 24(BX)                   // sad[3]=右下
 	RET
