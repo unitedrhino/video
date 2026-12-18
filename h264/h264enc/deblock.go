@@ -275,21 +275,53 @@ func deblockLumaH(buf []uint8, base int, stride int, alpha int, beta int, pthr [
 }
 
 // deblockChromaV 对 8x8 色度块的垂直中缝滤波(对应 C deblock_chroma_v,行 5986-5994)。
-// 逐行调用 deblockChroma(step=1),行推进 base+=stride;
-// thr/str 按行号 i>>1 索引,即上下两个 4 行段共用一组参数。
+// step=1 滤波体内联展开,消除逐行函数调用;thr/str 按行号 i>>1 索引,
+// 即上下两个 4 行段共用一组参数。滤波逻辑与 deblockChroma 逐句一致,输出逐字节相同。
 func deblockChromaV(buf []uint8, base int, stride int, a int, b int, thr []uint8, str []uint8) {
 	for i := 0; i < 8; i++ {
-		deblockChroma(buf, base, 1, a, b, int(thr[i>>1]), int(str[i>>1]))
+		if s := int(str[i>>1]); s != 0 {
+			// deblockChroma step=1 内联:p1/p0/q0/q1 位于 base-2/-1/0/+1
+			p1 := int(buf[base-2])
+			p0 := int(buf[base-1])
+			q0 := int(buf[base])
+			q1 := int(buf[base+1])
+			if deblockAbs(p0-q0) < a && deblockAbs(p1-p0) < b && deblockAbs(q1-q0) < b {
+				if s < 4 {
+					delta := clipRange(int(thr[i>>1])+1, ((q0-p0)*4+(p1-q1)+4)>>3)
+					buf[base-1] = byteclipDeblock(p0 + delta)
+					buf[base] = byteclipDeblock(q0 - delta)
+				} else {
+					buf[base-1] = uint8((2*p1 + p0 + q1 + 2) >> 2)
+					buf[base] = uint8((2*q1 + q0 + p1 + 2) >> 2)
+				}
+			}
+		}
 		base += stride
 	}
 }
 
 // deblockChromaH 对 8x8 色度块的水平中缝滤波(对应 C deblock_chroma_h,行 5996-6004)。
-// 逐列调用 deblockChroma(step=stride),列推进 base++;
-// thr/str 按列号 i>>1 索引,即左右两个 4 列段共用一组参数。
+// step=stride 滤波体内联展开,消除逐列函数调用;thr/str 按列号 i>>1 索引,
+// 即左右两个 4 列段共用一组参数。滤波逻辑与 deblockChroma 逐句一致,输出逐字节相同。
 func deblockChromaH(buf []uint8, base int, stride int, a int, b int, thr []uint8, str []uint8) {
 	for i := 0; i < 8; i++ {
-		deblockChroma(buf, base, stride, a, b, int(thr[i>>1]), int(str[i>>1]))
+		if s := int(str[i>>1]); s != 0 {
+			// deblockChroma step=stride 内联:p1/p0/q0/q1 位于 base∓2*stride/-stride/0/+stride
+			p1 := int(buf[base-2*stride])
+			p0 := int(buf[base-stride])
+			q0 := int(buf[base])
+			q1 := int(buf[base+stride])
+			if deblockAbs(p0-q0) < a && deblockAbs(p1-p0) < b && deblockAbs(q1-q0) < b {
+				if s < 4 {
+					delta := clipRange(int(thr[i>>1])+1, ((q0-p0)*4+(p1-q1)+4)>>3)
+					buf[base-stride] = byteclipDeblock(p0 + delta)
+					buf[base] = byteclipDeblock(q0 - delta)
+				} else {
+					buf[base-stride] = uint8((2*p1 + p0 + q1 + 2) >> 2)
+					buf[base] = uint8((2*q1 + q0 + p1 + 2) >> 2)
+				}
+			}
+		}
 		base++
 	}
 }
@@ -460,6 +492,16 @@ func dfRecordParams(df *deblockFilterT, mbType int, qpThis int, mbx int, mby int
 		par.strength32[4] = 0 // 帧顶或 slice 首行:上边界无可滤波邻块
 	}
 
+	// 全零强度快速路径:亮度/色度 8 组边界强度全为 0 时滤波整体为空操作
+	// (所有滤波入口按组检查 str!=0),只需推进行 QP 状态供下宏块顶边界使用;
+	// 不写 alpha/beta/tc0/qpC 也不置 parValid,deblockPicture 按 parValid 跳过
+	// 整宏块(含色度参数重算),与逐项执行的输出逐字节一致。
+	if par.strength32[0]|par.strength32[1]|par.strength32[2]|par.strength32[3]|
+		par.strength32[4]|par.strength32[5]|par.strength32[6]|par.strength32[7] == 0 {
+		df.dfQP[mbx] = uint8(qpThis)
+		return
+	}
+
 	qpTop := int(df.dfQP[mbx])
 	qpLeft := 0
 	if mbx > 0 {
@@ -525,40 +567,45 @@ func deblockPicture(enc *encoderT) {
 			lumaBase := origin + mby*16*enc.dec.Stride[0] + mbx*16
 			h264eDeblockLuma(enc.dec.Yuv[0], enc.dec.Stride[0], par, lumaBase)
 
-			// 色度轮:按记录的色度 QP 三元组重算 alpha/beta/tc0
-			strength := deblockStrengthView(par)
-			qpThis := int(par.qpC[0])
-			qpLeft := int(par.qpC[1])
-			qpTop := int(par.qpC[2])
-			if par.strength32[0] != 0 {
-				qp := (qpLeft + qpThis + 1) >> 1
-				lut := &aTc0B[qp-10+deblockAlphaOfs]
-				par.alpha[0] = lut[0]
-				par.beta[0] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
-				for i := 0; i < 4; i++ {
-					par.tc0[i] = lut[strength[i]]
+			// 色度轮:按记录的色度 QP 三元组重算 alpha/beta/tc0。
+			// 仅存在非零边界强度时才有滤波消费这些参数;全零组(快路径下不会到达,
+			// 部分零组时逐组条件跳过)重算结果不被读取,整段条件化跳过输出不变。
+			if par.strength32[0]|par.strength32[1]|par.strength32[2]|par.strength32[3]|
+				par.strength32[4]|par.strength32[5]|par.strength32[6]|par.strength32[7] != 0 {
+				strength := deblockStrengthView(par)
+				qpThis := int(par.qpC[0])
+				qpLeft := int(par.qpC[1])
+				qpTop := int(par.qpC[2])
+				if par.strength32[0] != 0 {
+					qp := (qpLeft + qpThis + 1) >> 1
+					lut := &aTc0B[qp-10+deblockAlphaOfs]
+					par.alpha[0] = lut[0]
+					par.beta[0] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+					for i := 0; i < 4; i++ {
+						par.tc0[i] = lut[strength[i]]
+					}
 				}
-			}
-			if par.strength32[4] != 0 {
-				qp := (qpTop + qpThis + 1) >> 1
-				lut := &aTc0B[qp-10+deblockAlphaOfs]
-				par.alpha[2] = lut[0]
-				par.beta[2] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
-				for i := 0; i < 4; i++ {
+				if par.strength32[4] != 0 {
+					qp := (qpTop + qpThis + 1) >> 1
+					lut := &aTc0B[qp-10+deblockAlphaOfs]
+					par.alpha[2] = lut[0]
+					par.beta[2] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+					for i := 0; i < 4; i++ {
+						par.tc0[16+i] = lut[strength[16+i]]
+					}
+				}
+				lut := &aTc0B[qpThis-10+deblockAlphaOfs]
+				par.alpha[1] = lut[0]
+				par.alpha[3] = lut[0]
+				par.beta[1] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+				par.beta[3] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+				for i := 4; i < 16; i++ {
+					par.tc0[i] = lut[strength[i]]
 					par.tc0[16+i] = lut[strength[16+i]]
 				}
+				copy(par.tc0[4:8], par.tc0[8:12])
+				copy(par.tc0[20:24], par.tc0[24:28])
 			}
-			lut := &aTc0B[qpThis-10+deblockAlphaOfs]
-			par.alpha[1] = lut[0]
-			par.alpha[3] = lut[0]
-			par.beta[1] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
-			par.beta[3] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
-			for i := 4; i < 16; i++ {
-				par.tc0[i] = lut[strength[i]]
-				par.tc0[16+i] = lut[strength[16+i]]
-			}
-			copy(par.tc0[4:8], par.tc0[8:12])
-			copy(par.tc0[20:24], par.tc0[24:28])
 			for i := 2; i != 0; i-- {
 				// 色度宏块 8x8:起点偏移按行宽 8 计算;guard 原点按平面减半
 				chromaBase := mby*8*enc.dec.Stride[i] + mbx*8
