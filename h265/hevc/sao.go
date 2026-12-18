@@ -1,6 +1,8 @@
 // 文件说明：HEVC 样本自适应偏移滤波，按只读源平面划分行任务并传播异常。
 package hevc
 
+import "slices"
+
 const (
 	saoOff  = 0
 	saoBand = 1
@@ -215,6 +217,9 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P) erro
 
 	copy(src[from:to], plane[from:to])
 
+	// 无禁滤变换块时，每个编码树块的内部可整行连续处理，避免逐变换块扫描。
+	hasNoFilter := slices.Contains(d.noFilter, true)
+
 	// Every block reads the copy and writes only its own samples, so the
 	// blocks spread over the workers once the copy is in place.
 	// tbIndex 在滤波坐标下等价于 (y*sh>>minTbLog2)*minTbWidth + x*sw>>minTbLog2：
@@ -307,6 +312,22 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P) erro
 							src[base+a[1]*stride+a[0]:], src[base+b[1]*stride+b[0]:],
 							run-x, o, maxV)
 					}
+				}
+
+				if !hasNoFilter {
+					if ilo < ihi {
+						o := &p.offset
+						if band {
+							saoBandRow(plane[y*stride+ilo:], src[y*stride+ilo:], ihi-ilo, p.band, o, shift, maxV)
+						} else {
+							base := y*stride + ilo
+							saoEdgeRow(plane[base:], src[base:],
+								src[base+a[1]*stride+a[0]:], src[base+b[1]*stride+b[0]:],
+								ihi-ilo, o, maxV)
+						}
+					}
+
+					continue
 				}
 
 				if tbShift >= 0 && tbYShift >= 0 {
