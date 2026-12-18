@@ -21,74 +21,39 @@ func weightUniBlock8(dst []uint8, dstStride int, src []int16, srcStride,
 		o <<= 8 - 8
 	}
 
-	// 此实现会生成 AVX-512 指令；不支持时保留普通 amd64 CPU 的可用性。
-	if !archsimd.X86.AVX512() || log2Wd < 1 || log2Wd > 30 {
+	// 仅 AVX-512 且参数在安全范围时走向量整块路径；其余回退逐像素实现。
+	if !archsimd.X86.AVX512() || log2Wd < 1 || log2Wd > 31 || w <= 0 || h <= 0 {
 		weightUniBlockScalar8(dst, dstStride, src, srcStride, w, h,
 			weight, int(o), log2Wd)
 
 		return
 	}
 
-	// DotProductPairs 每 dword 相邻两元素乘积相加：系数取隔位 w/0 与 0/w，
-	// 使偶 dword 与奇 dword 分别得到单个像素的乘积，与标量公式一致。
-	var cw, cz [16]int16
-	for i := 0; i < 16; i += 2 {
-		cw[i], cw[i+1] = int16(weight), 0
-		cz[i], cz[i+1] = 0, int16(weight)
-	}
-	weightRowsLo := archsimd.LoadInt16x16Array(&cw)
-	weightRowsHi := archsimd.LoadInt16x16Array(&cz)
+	// 向量常量按块构造一次，内部逐行处理 16 像素主段与尾部标量。
+	wv := archsimd.BroadcastInt32x16(int32(weight))
+	rv := archsimd.BroadcastInt32x16(int32(1) << uint(log2Wd-1))
+	sv := archsimd.BroadcastUint32x16(uint32(log2Wd))
+	ov := archsimd.BroadcastInt32x16(o)
+	zv := archsimd.BroadcastInt32x16(0)
+	mv := archsimd.BroadcastInt32x16(255)
 
-	var rv, ov, zv, mv [16]int32
-	var sv [16]uint32
-	for i := 0; i < 16; i++ {
-		rv[i] = int32(1) << uint(log2Wd-1)
-		sv[i] = uint32(log2Wd)
-		ov[i] = o
-		zv[i], mv[i] = 0, 255
-	}
-	round := archsimd.LoadInt32x16Array(&rv)
-	shift := archsimd.LoadUint32x16Array(&sv)
-	offs := archsimd.LoadInt32x16Array(&ov)
-	zeros := archsimd.LoadInt32x16Array(&zv)
-	maxs := archsimd.LoadInt32x16Array(&mv)
-	rLo, sLo, oLo := round.GetLo(), shift.GetLo(), offs.GetLo()
-	zLo, mLo := zeros.GetLo(), maxs.GetLo()
-
-	n := w &^ 15
-
-	for j := range h {
-		s := src[j*srcStride:]
-		d := dst[j*dstStride:]
-
+	for j := 0; j < h; j++ {
+		s := src[j*srcStride : j*srcStride+w]
+		d := dst[j*dstStride : j*dstStride+w]
 		x := 0
-		for ; x+16 <= n; x += 16 {
-			v := archsimd.LoadInt16x16(s[x : x+16 : x+16])
-			// DotProductPairs 与隔位系数配对：e 得偶位像素、o16 得奇位像素，
-			// 交错后即原像素顺序。
-			pe := v.DotProductPairs(weightRowsLo).Add(rLo).ShiftRight(sLo).
-				Add(oLo).Max(zLo).Min(mLo).SaturateToInt16()
-			po := v.DotProductPairs(weightRowsHi).Add(rLo).ShiftRight(sLo).
-				Add(oLo).Max(zLo).Min(mLo).SaturateToInt16()
-			// VPMOVUSWB 只填返回向量的低 8 字节，落到临时缓冲后拼 16 字节。
-			var b [16]uint8
-			pe.InterleaveLo(po).ToBits().SaturateToUint8().StoreArray((*[16]uint8)(b[:16]))
-			hi := pe.InterleaveHi(po).ToBits().SaturateToUint8()
-			var hb [16]uint8
-			hi.StoreArray((*[16]uint8)(hb[:]))
-			copy(b[8:16], hb[:8])
-			copy(d[x:x+16], b[:16])
+		for ; x+16 <= w; x += 16 {
+			v := archsimd.LoadInt16x16Array((*[16]int16)(s[x : x+16])).ExtendToInt32()
+			v = v.Mul(wv).Add(rv).ShiftRight(sv).Add(ov).Max(zv).Min(mv)
+			v.AsUint32x16().SaturateToUint8().Store(d[x : x+16])
 		}
-
-		for ; x < w; x++ { // 尾部残段标量，与原实现公式一致
-			t := int32(s[x])
-			t = ((t*int32(weight) + int32(1)<<uint(log2Wd-1)) >> uint(log2Wd)) + o
-			if t < 0 {
-				t = 0
-			} else if t > 255 {
-				t = 255
+		for ; x < w; x++ {
+			v := ((int32(s[x])*int32(weight) + int32(1)<<uint(log2Wd-1)) >> uint(log2Wd)) + o
+			if v < 0 {
+				v = 0
+			} else if v > 255 {
+				v = 255
 			}
-			d[x] = uint8(t)
+			d[x] = uint8(v)
 		}
 	}
 }
