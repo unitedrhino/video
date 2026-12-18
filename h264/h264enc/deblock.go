@@ -408,37 +408,229 @@ func dfStrength(df *deblockFilterT, mbType int, mbx int, strength []uint8) {
 	df.dfNzflag[mbx] = uint8(flag >> 20)
 
 	if mbType < 5 {
-		sv := 0  // 垂直边界写偏移(C 指针 sv)
-		sh := 16 // 水平边界写偏移(C 指针 sh)
-		mv := 0  // df.dfMv 游标(C 指针 mv)
-		for ccloop := 4; ccloop != 0; ccloop-- {
-			for cloop := 4; cloop != 0; cloop-- {
-				v := 0
-				if flag&(3<<4) != 0 { // 下邻 4x4 块含非零系数
-					v = 2
-				} else if mvDiffers3(df.dfMv[mv+4], df.dfMv[mv+5]) {
-					// 垂直边界两侧(下两格)MV 分量差 >3
-					v = 1
-				}
-				strength[sv] = uint8(v)
-				sv += 4
-
-				v = 0
-				if flag&33 != 0 { // 位 0(当前格)或位 5(右下格)含非零系数
-					v = 2
-				} else if mvDiffers3(df.dfMv[mv], df.dfMv[mv+5]) {
-					// 水平边界两侧(当前格与右下格)MV 分量差 >3
-					v = 1
-				}
-				strength[sh] = uint8(v)
-				sh++
-
-				flag >>= 1
-				mv++
-			}
-			flag >>= 1
-			sv -= 15
-			mv++
+		if flag&(3<<4) != 0 { // 下邻含非零系数
+			strength[0] = 2
+		} else if mvDiffers3(df.dfMv[4], df.dfMv[5]) {
+			strength[0] = 1
+		} else {
+			strength[0] = 0
+		}
+		if flag&(1<<0|1<<5) != 0 { // 当前/右下含非零系数
+			strength[16] = 2
+		} else if mvDiffers3(df.dfMv[0], df.dfMv[5]) {
+			strength[16] = 1
+		} else {
+			strength[16] = 0
+		}
+		if flag&(3<<5) != 0 { // 下邻含非零系数
+			strength[4] = 2
+		} else if mvDiffers3(df.dfMv[5], df.dfMv[6]) {
+			strength[4] = 1
+		} else {
+			strength[4] = 0
+		}
+		if flag&(1<<1|1<<6) != 0 { // 当前/右下含非零系数
+			strength[17] = 2
+		} else if mvDiffers3(df.dfMv[1], df.dfMv[6]) {
+			strength[17] = 1
+		} else {
+			strength[17] = 0
+		}
+		if flag&(3<<6) != 0 { // 下邻含非零系数
+			strength[8] = 2
+		} else if mvDiffers3(df.dfMv[6], df.dfMv[7]) {
+			strength[8] = 1
+		} else {
+			strength[8] = 0
+		}
+		if flag&(1<<2|1<<7) != 0 { // 当前/右下含非零系数
+			strength[18] = 2
+		} else if mvDiffers3(df.dfMv[2], df.dfMv[7]) {
+			strength[18] = 1
+		} else {
+			strength[18] = 0
+		}
+		if flag&(3<<7) != 0 { // 下邻含非零系数
+			strength[12] = 2
+		} else if mvDiffers3(df.dfMv[7], df.dfMv[8]) {
+			strength[12] = 1
+		} else {
+			strength[12] = 0
+		}
+		if flag&(1<<3|1<<8) != 0 { // 当前/右下含非零系数
+			strength[19] = 2
+		} else if mvDiffers3(df.dfMv[3], df.dfMv[8]) {
+			strength[19] = 1
+		} else {
+			strength[19] = 0
+		}
+		if flag&(3<<9) != 0 { // 下邻含非零系数
+			strength[1] = 2
+		} else if mvDiffers3(df.dfMv[9], df.dfMv[10]) {
+			strength[1] = 1
+		} else {
+			strength[1] = 0
+		}
+		if flag&(1<<5|1<<10) != 0 { // 当前/右下含非零系数
+			strength[20] = 2
+		} else if mvDiffers3(df.dfMv[5], df.dfMv[10]) {
+			strength[20] = 1
+		} else {
+			strength[20] = 0
+		}
+		if flag&(3<<10) != 0 { // 下邻含非零系数
+			strength[5] = 2
+		} else if mvDiffers3(df.dfMv[10], df.dfMv[11]) {
+			strength[5] = 1
+		} else {
+			strength[5] = 0
+		}
+		if flag&(1<<6|1<<11) != 0 { // 当前/右下含非零系数
+			strength[21] = 2
+		} else if mvDiffers3(df.dfMv[6], df.dfMv[11]) {
+			strength[21] = 1
+		} else {
+			strength[21] = 0
+		}
+		if flag&(3<<11) != 0 { // 下邻含非零系数
+			strength[9] = 2
+		} else if mvDiffers3(df.dfMv[11], df.dfMv[12]) {
+			strength[9] = 1
+		} else {
+			strength[9] = 0
+		}
+		if flag&(1<<7|1<<12) != 0 { // 当前/右下含非零系数
+			strength[22] = 2
+		} else if mvDiffers3(df.dfMv[7], df.dfMv[12]) {
+			strength[22] = 1
+		} else {
+			strength[22] = 0
+		}
+		if flag&(3<<12) != 0 { // 下邻含非零系数
+			strength[13] = 2
+		} else if mvDiffers3(df.dfMv[12], df.dfMv[13]) {
+			strength[13] = 1
+		} else {
+			strength[13] = 0
+		}
+		if flag&(1<<8|1<<13) != 0 { // 当前/右下含非零系数
+			strength[23] = 2
+		} else if mvDiffers3(df.dfMv[8], df.dfMv[13]) {
+			strength[23] = 1
+		} else {
+			strength[23] = 0
+		}
+		if flag&(3<<14) != 0 { // 下邻含非零系数
+			strength[2] = 2
+		} else if mvDiffers3(df.dfMv[14], df.dfMv[15]) {
+			strength[2] = 1
+		} else {
+			strength[2] = 0
+		}
+		if flag&(1<<10|1<<15) != 0 { // 当前/右下含非零系数
+			strength[24] = 2
+		} else if mvDiffers3(df.dfMv[10], df.dfMv[15]) {
+			strength[24] = 1
+		} else {
+			strength[24] = 0
+		}
+		if flag&(3<<15) != 0 { // 下邻含非零系数
+			strength[6] = 2
+		} else if mvDiffers3(df.dfMv[15], df.dfMv[16]) {
+			strength[6] = 1
+		} else {
+			strength[6] = 0
+		}
+		if flag&(1<<11|1<<16) != 0 { // 当前/右下含非零系数
+			strength[25] = 2
+		} else if mvDiffers3(df.dfMv[11], df.dfMv[16]) {
+			strength[25] = 1
+		} else {
+			strength[25] = 0
+		}
+		if flag&(3<<16) != 0 { // 下邻含非零系数
+			strength[10] = 2
+		} else if mvDiffers3(df.dfMv[16], df.dfMv[17]) {
+			strength[10] = 1
+		} else {
+			strength[10] = 0
+		}
+		if flag&(1<<12|1<<17) != 0 { // 当前/右下含非零系数
+			strength[26] = 2
+		} else if mvDiffers3(df.dfMv[12], df.dfMv[17]) {
+			strength[26] = 1
+		} else {
+			strength[26] = 0
+		}
+		if flag&(3<<17) != 0 { // 下邻含非零系数
+			strength[14] = 2
+		} else if mvDiffers3(df.dfMv[17], df.dfMv[18]) {
+			strength[14] = 1
+		} else {
+			strength[14] = 0
+		}
+		if flag&(1<<13|1<<18) != 0 { // 当前/右下含非零系数
+			strength[27] = 2
+		} else if mvDiffers3(df.dfMv[13], df.dfMv[18]) {
+			strength[27] = 1
+		} else {
+			strength[27] = 0
+		}
+		if flag&(3<<19) != 0 { // 下邻含非零系数
+			strength[3] = 2
+		} else if mvDiffers3(df.dfMv[19], df.dfMv[20]) {
+			strength[3] = 1
+		} else {
+			strength[3] = 0
+		}
+		if flag&(1<<15|1<<20) != 0 { // 当前/右下含非零系数
+			strength[28] = 2
+		} else if mvDiffers3(df.dfMv[15], df.dfMv[20]) {
+			strength[28] = 1
+		} else {
+			strength[28] = 0
+		}
+		if flag&(3<<20) != 0 { // 下邻含非零系数
+			strength[7] = 2
+		} else if mvDiffers3(df.dfMv[20], df.dfMv[21]) {
+			strength[7] = 1
+		} else {
+			strength[7] = 0
+		}
+		if flag&(1<<16|1<<21) != 0 { // 当前/右下含非零系数
+			strength[29] = 2
+		} else if mvDiffers3(df.dfMv[16], df.dfMv[21]) {
+			strength[29] = 1
+		} else {
+			strength[29] = 0
+		}
+		if flag&(3<<21) != 0 { // 下邻含非零系数
+			strength[11] = 2
+		} else if mvDiffers3(df.dfMv[21], df.dfMv[22]) {
+			strength[11] = 1
+		} else {
+			strength[11] = 0
+		}
+		if flag&(1<<17|1<<22) != 0 { // 当前/右下含非零系数
+			strength[30] = 2
+		} else if mvDiffers3(df.dfMv[17], df.dfMv[22]) {
+			strength[30] = 1
+		} else {
+			strength[30] = 0
+		}
+		if flag&(3<<22) != 0 { // 下邻含非零系数
+			strength[15] = 2
+		} else if mvDiffers3(df.dfMv[22], df.dfMv[23]) {
+			strength[15] = 1
+		} else {
+			strength[15] = 0
+		}
+		if flag&(1<<18|1<<23) != 0 { // 当前/右下含非零系数
+			strength[31] = 2
+		} else if mvDiffers3(df.dfMv[18], df.dfMv[23]) {
+			strength[31] = 1
+		} else {
+			strength[31] = 0
 		}
 	} else {
 		// 帧内:去块模式 #3,内部 3 列与内部 3 行强度全 3

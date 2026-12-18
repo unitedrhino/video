@@ -120,14 +120,9 @@ func mvEqual(p0 Point, p1 Point) bool {
 // ABS 宏内联展开;int16 差值先提升为 int 再取绝对值,与 C 的整型提升一致。
 func mvDiffers3(p0 Point, p1 Point) bool {
 	dx := int(p0.X) - int(p1.X)
-	if dx < 0 {
-		dx = -dx
-	}
 	dy := int(p0.Y) - int(p1.Y)
-	if dy < 0 {
-		dy = -dy
-	}
-	return dx > 3 || dy > 3
+	// |d|>3 等价于无符号区间 d∈[-2,4] 之外：d+3∈[0,6]。
+	return uint32(dx+3) > 6 || uint32(dy+3) > 6
 }
 
 // mvAdd 运动向量逐分量相加(对应 C mv_add,行 8248-8259)。
