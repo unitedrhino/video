@@ -185,15 +185,22 @@ var cabacRenormShift = [64]uint8{
 // 由 TestCABACDecisionRowDerived 与差分参考模型测试守护。
 var cabacDecisionRow [128][4]uint32
 
+// cabacDecisionRowFlat 是同一合并决策表的一维平铺副本,按 st*4+col 索引。
+// 热路径用 (st<<2)|(rng>>6)&3 掩码取下标,平铺后索引恒在 [0,511),
+// 编译器可省去二维数组的两次边界检查。
+var cabacDecisionRowFlat [512]uint32
+
 func init() {
 	for st := 0; st < 128; st++ {
 		for col := 0; col < 4; col++ {
 			lps := uint32(cabacRangeLPS[st>>1][col])
 			// bit8..15 存 bin=0 的转移,bit16..23 存 bin=1 的转移,
 			// 编码器按 bin 值直接移位取列,语义与 cabacTransition[st][b] 一致。
-			cabacDecisionRow[st][col] = lps |
+			row := lps |
 				uint32(cabacTransition[st][0])<<8 |
 				uint32(cabacTransition[st][1])<<16
+			cabacDecisionRow[st][col] = row
+			cabacDecisionRowFlat[st<<2|col] = row
 		}
 	}
 }
