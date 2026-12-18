@@ -59,11 +59,12 @@ type RunParam struct {
 	PreferSkip  bool // 提高跳过阈值以减少帧间搜索和残差编码，可能损失细节。
 	SkipSAD     bool // PreferSkip 下同时限制最大与总 SAD，避免接受局部误差过大的块。
 
-	FrameType         int // 帧类型覆盖(frameType*);0 = 按 GOP 规则
-	DesiredFrameBytes int // 目标帧大小,典型 = 码率/帧率;0 = 不限制
-	QPMin             int // 最小量化参数,范围 [10; qp_max]
-	QPMax             int // 最大量化参数,范围 [qp_min; 51]
-	DesiredNaluBytes  int // 目标 NALU 大小,超过即切分;0 = 单 NALU
+	FrameType         int  // 帧类型覆盖(frameType*);0 = 按 GOP 规则
+	DesiredFrameBytes int  // 目标帧大小,典型 = 码率/帧率;0 = 不限制
+	QPMin             int  // 最小量化参数,范围 [10; qp_max]
+	QPMax             int  // 最大量化参数,范围 [qp_min; 51]
+	DesiredNaluBytes  int  // 目标 NALU 大小,超过即切分;0 = 单 NALU
+	Deblock           bool // 显式启用去块滤波,解除 EncodeSpeed 8/10 的默认禁用;false = 保持速度档默认行为
 }
 
 // statusError 将 C 错误码转为 error;0 表示成功返回 nil。

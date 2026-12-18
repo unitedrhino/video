@@ -436,19 +436,161 @@ func dfStrength(df *deblockFilterT, mbType int, mbx int, strength []uint8) {
 	df.mbType[mbx] = int8(mbType)
 }
 
-// mbDeblock 对当前宏块执行亮度 + 色度去块滤波(对应 C mb_deblock,行 10439-10513)。
-// df 为帧级滤波上下文,mbType 为当前宏块类型,qpThis 为当前宏块 QP,
-// mbx/mby 为当前重建平面内的宏块坐标,mbyuv 为重建图像平面组,intraBLFlag 为 slice 起始标志
-// (多线程裁剪后恒 0,保留参数以对齐 C 调用形态)。
+// dfRecordParams 在当前宏块编码完成时记录其去块滤波参数(不修改像素)。
+// 与 C mb_deblock 的参数计算段逐句对应:
+//   - dfStrength 计算 4 列 + 4 行边界强度并更新 df 运行状态(nzflag/dfMv/mbType);
+//   - 帧左边界/slice 首宏块清零左列强度,帧顶/slice 首行清零顶行强度
+//     (slice 首行由 slice.startRow 统一表达,单 slice 恒 0);
+//   - 顶边界/左边界 alpha/beta 用相邻宏块 QP 均值查表,内部边界用当前 QP;
+//   - 色度轮 QP 经 qpy2qpc 映射后存入 par.qpC,滤波重放时据此重算色度参数。
 //
-// 平面切片约定:C 版 mbyuv->yuv[i] 是随宏块推进的指针,Go 版约定 yuv[i] 为平面
-// 初始基点切片(不推进),本函数按 (mbx,mby) 计算当前宏块起点偏移 lumaBase/chromaBase,
-// 与 C 指针指向同一像素。
-//
-// 主循环两轮:第一轮计算亮度参数并滤波,随后 QP 经 qpy2qpc 映射为色度 QP;
-// 第二轮复算色度参数并滤波后退出。alpha/beta 取边界两侧 QP 均值(或当前 QP)
-// 查 aTc0B 表,tc0 按各边界强度查同表(lut[0] 复用为 alpha、lut[4] 复用为 beta,
-// 强度 0/4 的 tc0 位置为死值,不会被滤波路径读取)。
+// qpTop/qpLeft 为上一行/左邻宏块的亮度 QP,读自 df.dfQP 行状态
+// (无邻块时 0,与 C 的 df_qp 初值一致,此时对应边界强度已被清零,
+// 数值不参与滤波)。
+// 记录的参数存入 df.par[mbNum],帧尾由 deblockPicture 按光栅序消费。
+func dfRecordParams(df *deblockFilterT, mbType int, qpThis int, mbx int, mby int, mbNum int) {
+	par := &df.par[mbNum]
+	strength := deblockStrengthView(par)
+
+	dfStrength(df, mbType, mbx, strength)
+	if mbx == 0 {
+		par.strength32[0] = 0 // 帧左边界:左边界无邻块,不滤波
+	}
+	if mby == 0 {
+		par.strength32[4] = 0 // 帧顶或 slice 首行:上边界无可滤波邻块
+	}
+
+	qpTop := int(df.dfQP[mbx])
+	qpLeft := 0
+	if mbx > 0 {
+		qpLeft = int(df.dfQP[mbx-1])
+	}
+	df.dfQP[mbx] = uint8(qpThis)
+	par.qpC[0] = uint8(qpy2qpc[qpThis+rcDqpChroma])
+	par.qpC[1] = uint8(qpy2qpc[qpLeft+rcDqpChroma])
+	par.qpC[2] = uint8(qpy2qpc[qpTop+rcDqpChroma])
+
+	if par.strength32[0] != 0 {
+		qp := (qpLeft + qpThis + 1) >> 1
+		lut := &aTc0B[qp-10+deblockAlphaOfs]
+		par.alpha[0] = lut[0]
+		par.beta[0] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+		for i := 0; i < 4; i++ {
+			par.tc0[i] = lut[strength[i]]
+		}
+	}
+	if par.strength32[4] != 0 {
+		qp := (qpTop + qpThis + 1) >> 1
+		lut := &aTc0B[qp-10+deblockAlphaOfs]
+		par.alpha[2] = lut[0]
+		par.beta[2] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+		for i := 0; i < 4; i++ {
+			par.tc0[16+i] = lut[strength[16+i]]
+		}
+	}
+
+	lut := &aTc0B[qpThis-10+deblockAlphaOfs]
+	par.alpha[1] = lut[0]
+	par.alpha[3] = lut[0]
+	par.beta[1] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+	par.beta[3] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+	for i := 4; i < 16; i++ {
+		par.tc0[i] = lut[strength[i]]
+		par.tc0[16+i] = lut[strength[16+i]]
+	}
+	df.parValid[mbNum] = true
+}
+
+// deblockPicture 一帧全部宏块重构完成后,按宏块光栅序对重建帧执行去块滤波
+// (标准 H.264 时序:帧内预测用未滤波邻块,整帧重构后再滤波)。
+// 单 slice 与并行固定行 slice 均在 encodeSlicesParallel/encodeSlice 返回后的
+// 帧级位置调用;dec 平面为整帧布局(含 ConstInputFlag 原点偏移)。
+// 亮度参数直接使用编码期记录值;色度参数按记录的色度 QP 重算
+// (等价 mbDeblock 第二轮循环,含 OMX 兼容的 tc0 组复制)。
+func deblockPicture(enc *encoderT) {
+	nmbx := enc.frame.nmbx
+	nmby := enc.frame.nmby
+	// 非 const_input 模式 dec 为紧凑布局(原点 0);const_input 模式带 guard 原点
+	origin := 0
+	if enc.param.ConstInputFlag != 0 {
+		origin = planeOrigin(&enc.dec, 0)
+	}
+	for mby := 0; mby < nmby; mby++ {
+		for mbx := 0; mbx < nmbx; mbx++ {
+			mbNum := mby*nmbx + mbx
+			if !enc.df.parValid[mbNum] {
+				continue
+			}
+			par := &enc.df.par[mbNum]
+			lumaBase := origin + mby*16*enc.dec.Stride[0] + mbx*16
+			h264eDeblockLuma(enc.dec.Yuv[0], enc.dec.Stride[0], par, lumaBase)
+
+			// 色度轮:按记录的色度 QP 三元组重算 alpha/beta/tc0
+			strength := deblockStrengthView(par)
+			qpThis := int(par.qpC[0])
+			qpLeft := int(par.qpC[1])
+			qpTop := int(par.qpC[2])
+			if par.strength32[0] != 0 {
+				qp := (qpLeft + qpThis + 1) >> 1
+				lut := &aTc0B[qp-10+deblockAlphaOfs]
+				par.alpha[0] = lut[0]
+				par.beta[0] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+				for i := 0; i < 4; i++ {
+					par.tc0[i] = lut[strength[i]]
+				}
+			}
+			if par.strength32[4] != 0 {
+				qp := (qpTop + qpThis + 1) >> 1
+				lut := &aTc0B[qp-10+deblockAlphaOfs]
+				par.alpha[2] = lut[0]
+				par.beta[2] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+				for i := 0; i < 4; i++ {
+					par.tc0[16+i] = lut[strength[16+i]]
+				}
+			}
+			lut := &aTc0B[qpThis-10+deblockAlphaOfs]
+			par.alpha[1] = lut[0]
+			par.alpha[3] = lut[0]
+			par.beta[1] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+			par.beta[3] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+			for i := 4; i < 16; i++ {
+				par.tc0[i] = lut[strength[i]]
+				par.tc0[16+i] = lut[strength[16+i]]
+			}
+			copy(par.tc0[4:8], par.tc0[8:12])
+			copy(par.tc0[20:24], par.tc0[24:28])
+			for i := 2; i != 0; i-- {
+				// 色度宏块 8x8:起点偏移按行宽 8 计算;guard 原点按平面减半
+				chromaBase := mby*8*enc.dec.Stride[i] + mbx*8
+				if origin != 0 {
+					chromaBase += planeOrigin(&enc.dec, i)
+				}
+				h264eDeblockChroma(enc.dec.Yuv[i], enc.dec.Stride[i], par, chromaBase)
+			}
+		}
+	}
+}
+
+// dfResetPicture 重置帧级去块重放缓冲(每帧编码前调用):
+// 清空逐宏块参数有效标志(VBV 透明帧无记录,不滤波)与行 QP 状态;
+// dfQP 行缓冲清零对齐 C 每帧 reset 段对 deblock_filter_t 的清零。
+func dfResetPicture(df *deblockFilterT, nmb int, nmbx int) {
+	if cap(df.par) < nmb {
+		df.par = make([]deblockParamsT, nmb)
+		df.parValid = make([]bool, nmb)
+	} else {
+		df.par = df.par[:nmb]
+		clear(df.parValid)
+	}
+	if len(df.dfQP) < nmbx {
+		return // dfQP/mbType 由 encAllocScratch 分配,此处仅防御
+	}
+	clear(df.dfQP)
+	clear(df.mbType)
+}
+
+// mbDeblock 旧入口(逐宏块立即滤波):已废弃,保留签名供对拍工具参考;
+// 生产路径改用 dfRecordParams + deblockPicture 帧级重放。
 func mbDeblock(df *deblockFilterT, mbType int, qpThis int, mbx int, mby int, mbyuv *IoYuv, intraBLFlag int) {
 	var par deblockParamsT
 	strength := deblockStrengthView(&par)

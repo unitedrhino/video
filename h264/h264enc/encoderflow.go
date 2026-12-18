@@ -375,6 +375,11 @@ func encodeOne(enc *encoderT, origFrameType int, frameType int, longTermIdxUse i
 	enc.mb.y = 0
 	enc.mb.num = 0
 
+	// 标准时序去块:帧前重置逐宏块参数重放缓冲(仅去块启用时有意义)
+	if enc.speed.disableDeblock == 0 {
+		dfResetPicture(&enc.df, enc.frame.nmb, enc.frame.nmbx)
+	}
+
 	// long-term 参考缓冲激活(C 11285-11292 行)裁剪:use > 0 恒不成立
 
 	if enc.param.VBVSizeBytes != 0 && longTermIdxUse == 0 && longTermIdxUpdate <= 0 &&
@@ -421,6 +426,13 @@ func encodeOne(enc *encoderT, origFrameType int, frameType int, longTermIdxUse i
 	// update > 0 时置 lt_used[update-1](C 11385-11387 行)裁剪
 	if longTermIdxUpdate == 0 {
 		enc.shortTermUsed = 1
+	}
+
+	// 标准时序去块:一帧全部宏块重构完成后,对重建帧按光栅序执行去块滤波,
+	// 再落参考缓冲。滤波读取/修改 enc.dec(与逐宏块路径同一重建平面);
+	// VBV 透明帧分支无编码宏块(无参数记录),自然跳过。
+	if enc.speed.disableDeblock == 0 {
+		deblockPicture(enc)
 	}
 
 	rcFrameEnd(enc, encFlowB2I(longTermIdxUse == -1), encFlowB2I(enc.mb.skipRun == enc.frame.nmb))
@@ -486,10 +498,15 @@ func (e *Encoder) EncodeFrame(run RunParam, yuv IoYuv) ([]byte, error) {
 		enc.runParam.QPMin = rcMinQP
 	}
 
-	// 高速档 8/10 禁用去块滤波(C 11517 行)
-	enc.speed.disableDeblock = 0
-	if run.EncodeSpeed == 8 || run.EncodeSpeed == 10 {
-		enc.speed.disableDeblock = 1
+	// 去块滤波开关决策:RunParam.Deblock 显式置位时优先,解除速度档 8/10 的
+	// 默认禁用(解耦速度与去块);未置位时保持存量行为(速度档 8/10 关闭去块)。
+	if run.Deblock {
+		enc.speed.disableDeblock = 0
+	} else {
+		enc.speed.disableDeblock = 0
+		if run.EncodeSpeed == 8 || run.EncodeSpeed == 10 {
+			enc.speed.disableDeblock = 1
+		}
 	}
 
 	if enc.param.ConstInputFlag == 0 {

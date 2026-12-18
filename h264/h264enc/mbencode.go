@@ -9,7 +9,7 @@ package h264enc
 //  3. 类型仍未决(>= 0)时做帧内 16x16 与 4x4 模式决策;
 //  4. 按最终类型生成或复用色度预测;
 //  5. mbWrite 完成变换量化、重建与码流写出(slice.go 任务交付);
-//  6. 未禁用时对本宏块执行去块滤波。
+//  6. 未禁用时记录本宏块去块参数,帧级统一滤波(标准 H.264 时序)。
 //
 // 移植裁剪:
 //   - H264E_SVC_API:inter-layer 预测的 base_mode 分支与 _WRITE_MB 跳转删除,
@@ -20,9 +20,10 @@ package h264enc
 // 模块本地命名,避免与 rc/slice 模块任务的常量定义冲突。
 const mbSliceTypeP = 0
 
-// mbEncode 编码单个宏块:模式决策、色度预测、码流写出与去块滤波
+// mbEncode 编码单个宏块:模式决策、色度预测、码流写出与去块参数记录
 // (对应 C mb_encode,行 10521-10609)。
 // 裁剪说明:C 形参 enc_type 仅服务 SVC 分支,SVC 删除后省略;
+// 去块滤波改在帧级重放(见 deblock.go deblockPicture),本函数只记录参数。
 func mbEncode(enc *encoderT) {
 	// top_line 缓冲布局:前 48 字节为左邻像素与 guard,其后每宏块列 32 字节
 	// (亮度 16 + 色度 U8+V8 16);left 指向缓冲首字节,top 指向本宏块列
@@ -105,11 +106,14 @@ func mbEncode(enc *encoderT) {
 	mbWrite(enc, skipRefOff, chromaRef)
 
 	if enc.speed.disableDeblock == 0 {
-		// 固定行 slice 使用局部重建平面坐标,使 slice 首行自然屏蔽顶边滤波。
+		// 标准时序修复:编码期只记录本宏块去块参数(强度/QP/alpha/beta/tc0),
+		// 不修改重建像素;一帧全部宏块重构后由帧级 deblockPicture 光栅序重放,
+		// 保证帧内预测读到的邻块与标准解码器一致(未滤波)。
+		// mby 传 slice 局部行号:slice 首行清顶边界强度,与并行 slice 语义一致。
 		deblockY := enc.mb.y
 		if enc.slice.decBand {
 			deblockY -= enc.slice.startRow
 		}
-		mbDeblock(&enc.df, enc.mb.typ, enc.rc.prevQP, enc.mb.x, deblockY, &enc.dec, 0)
+		dfRecordParams(&enc.df, enc.mb.typ, enc.rc.prevQP, enc.mb.x, deblockY, enc.mb.num)
 	}
 }

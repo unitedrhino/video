@@ -60,12 +60,24 @@ type scratchT struct {
 //	T0 T1 T2 T4
 //	L0 i0 i1 i2 i3
 //	L1 ...
+//
+// dfQP/mbType 在标准时序下同时服务两个用途:
+//  1. 编码期按行维护当前行宏块 QP/类型,供下一行宏块的顶边界参数计算
+//     (dfStrength 读 mbType[mbx] 判上邻帧内,dfRecordParams 读 dfQP[mbx] 取上邻 QP);
+//  2. 滤波重放期的行状态已由 dfStrength 在编码期完整消费,不再需要。
 type deblockFilterT struct {
 	dfMv     [24]Point
 	dfQP     []uint8 // 当前行宏块的 QP
 	mbType   []int8  // 当前行宏块的类型
 	nzflag   uint32  // 非零 4x4 块位标志(左邻)
 	dfNzflag []uint8 // 非零 4x4 块位标志(上邻,仅低 4 位有效)
+
+	// 帧级去块重放缓冲(标准时序修复):逐宏块滤波参数在编码期记录,
+	// 一帧全部宏块重构完成后按光栅序重放滤波(见 deblockPicture)。
+	// par 为每宏块 deblockParamsT(含 strength/alpha/beta/tc0 与色度 QP),
+	// parValid 标记对应宏块参数已记录(VBV 透明帧无编码宏块时不滤波)。
+	par      []deblockParamsT
+	parValid []bool
 }
 
 // deblockParamsT 当前宏块的去块滤波参数(对应 C deblock_params_t)。
@@ -74,6 +86,10 @@ type deblockParamsT struct {
 	tc0        [32]uint8 // 4 列 + 4 行的 TC0 参数
 	alpha      [4]uint8  // 边界/内部的 alpha
 	beta       [4]uint8  // 边界/内部的 beta
+	// qpC 色度轮 QP 三元组(当前/左邻/上邻,经 qpy2qpc 映射)。
+	// 去块滤波推迟到帧级重放时,亮度参数已在编码期算好存入本结构,
+	// 色度参数在滤波时用 qpC 重算(见 mbDeblockFilterAt)。
+	qpC [3]uint8
 }
 
 // IoYuv 平面 YUV420 图像描述(对应 C H264E_io_yuv_t)。
