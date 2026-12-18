@@ -17,5 +17,5 @@
 // 不符）；解码方向与 8bit 编码不受影响。
 //
 // 典型用法见 hevc 与 heic 包文档；H.265→H.264 纯 Go 转码管线见
-// h265/transcode，Rockchip MPP 硬件转码后端见 h265/rkmpp。
+// h265/transcode，硬件转码后端见 h265/rkmpp（RK3576 MPP）与 h265/vaapi（Linux VA-API）。
 package h265

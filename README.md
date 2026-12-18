@@ -4,21 +4,22 @@
   <a href="README.md">简体中文</a> | <a href="README_en.md">English</a>
 </p>
 
-**纯 Go 视频库，支持 H.265 → H.264 实时转码、H.264 与 H.265 编解码、HEIC 图像处理和 RK3576 硬件加速。**
+**纯 Go 视频库，支持 H.265 → H.264 实时转码、H.264 与 H.265 编解码、HEIC 图像处理，以及 RK3576 MPP 与 Linux VA-API 硬件加速。**
 
-`video` 从联犀物联网平台的 `share` 模块独立出来，可以直接嵌入 Go 服务或边缘网关。支持 `CGO_ENABLED=0` 构建，无需启动 FFmpeg 进程。启用硬件加速时需由系统提供 Rockchip MPP 共享库和设备访问权限。
+`video` 从联犀物联网平台的 `share` 模块独立出来，可以直接嵌入 Go 服务或边缘网关。支持 `CGO_ENABLED=0` 构建，全程无 cgo、无需启动 FFmpeg 进程。启用硬件加速时由系统提供 Rockchip MPP 或 libva 共享库和设备访问权限。
 
-[功能说明](#功能说明) · [快速上手](#快速上手) · [RK3576 自动加速](#rk3576-自动硬件加速) · [FFmpeg 性能对照](PERFORMANCE.md) · [能力矩阵](#能力矩阵)
+[功能说明](#功能说明) · [快速上手](#快速上手) · [自动硬件加速](#自动硬件加速) · [FFmpeg 性能对照](PERFORMANCE.md) · [能力矩阵](#能力矩阵)
 
 ## 功能说明
 
-摄像头输出 H.265，播放端只支持 H.264 时，用 `transcode.New` 做软件转码。希望同一程序在 RK3576 上优先使用硬件时，选 `rkmpp.NewAuto`。如果只需要取画面做分析，直接解码即可。
+如果摄像头输出 H.265、播放端只支持 H.264，用 `transcode.New` 做软件转码。希望同一程序在 RK3576 上优先使用 MPP 硬件，选 `rkmpp.NewAuto`；在 x86_64/ARM64 Linux 上优先使用 VA-API 硬件，选 `vaapi.NewAuto`。如果只需要取画面做分析，直接解码即可。
 
 | 使用场景 | 输入 → 输出 | Go 调用入口 | 使用要点 |
 |---|---|---|---|
 | 兼容 H.264 播放端 | H.265 Annex-B → H.264 Annex-B | [`transcode.New`](h265/transcode) + `Feed` | 可接收含 B 帧的 HEVC，输出 I/P 帧。结束时用 `Flush` 取回尾帧 |
 | 关联每帧的时间戳 | 一幅 HEVC 图像及标签 → 带原标签的 H.264 帧 | [`FeedTagged` / `FeedAU`](h265/transcode/transcode.go) | 一次提交一幅图像。帧重排序后，调用方按 `Tag` 找回时间戳 |
 | 在 RK3576 上加速转码 | H.265 → MPP 硬解、硬编 → H.264 | [`rkmpp.NewAuto`](h265/rkmpp/auto.go) | Linux ARM64。探测或按已知宽高预分配失败时回退纯 Go，运行中错误由调用方处理 |
+| 在 VA-API 设备上加速转码 | H.265 → VA-API 硬解、硬编 → H.264 | [`vaapi.NewAuto`](h265/vaapi/vaapi.go) | Linux x86_64/ARM64。探测 HEVC Main VLD 解码与 H.264 Main 编码会话，失败时回退纯 Go |
 | 从 H.264 取画面 | H.264 Annex-B → 8 位 YUV420 | [`h264dec.H264bsdDecodeInternal`](h264/h264dec) | 仅支持 Baseline/CAVLC 的 I/P 帧，无法解码 Main/CABAC |
 | 把原始画面编码为 H.264 | 8 位 YUV420 → H.264 Annex-B | [`h264enc.NewEncoder`](h264/h264enc) + `EncodeFrame` | 默认 Baseline/CAVLC，可选 Main/CABAC。输出 I/P 帧 |
 | 从 H.265 取画面 | HEVC NAL 单元 → 按显示顺序排列的 `hevc.Picture` | [`hevc.Decoder.DecodeNAL`](h265/hevc/decoder.go) | 支持 8–16 位输入。流结束时用 `Flush` 排出重排序缓冲中的画面 |
@@ -29,7 +30,7 @@
 
 ### 联犀中的用法
 
-- **预览摄像头画面**时，`avsvr` 为需要 H.264 的客户端转码。若 MPP 在运行中报错，服务释放旧实例，从下一个带参数集的完整随机访问帧开始软件转码。
+- **预览摄像头画面**时，`avsvr` 为需要 H.264 的客户端转码。若硬件后端在运行中报错，服务释放旧实例，从下一个带参数集的完整随机访问帧开始软件转码。
 - **从视频通话中抽帧**时，`imsvr` 用 `h264dec` 将兼容的 H.264 帧解成 YUV420，再由服务缩放、生成 JPEG，供视觉分析使用。
 
 表中的 **Annex-B** 是用起始码分隔 NAL 单元的视频裸流。处理 RTSP 或 MP4 输入时，应用需先从 RTP 包或容器中提取视频数据，再交给编解码器。应用负责输出封装和音视频同步，音频编解码、重采样和时间戳处理可搭配 [unitedrhino/audio](https://github.com/unitedrhino/audio)。
@@ -39,6 +40,8 @@
 **独立库复测**使用仓库自带的 720p 样本。在相同的 4 个逻辑 CPU 上各跑 4 轮，输出体积相差 0.86%。Go 和 FFmpeg/libx264 的实际耗时中位数分别为 3.856 秒和 2.654 秒，进程峰值内存中位数分别为 38.5 MiB 和 136.2 MiB。两边都解出了完整的 300 帧。
 
 **[四路 1080p30 复测](benchmarks/1080p/)** 也加入了直接调用 FFmpeg 库的对照。四路各自转码同一段 10 秒的合成视频，共用 4 个逻辑 CPU。两组单进程实现中，Go 与 FFmpeg/libx264 的实际耗时中位数分别为 23.10 秒和 13.36 秒，采样峰值 PSS 分别为 212.4 MiB 和 320.6 MiB。Go 输出大 0.76%，亮度 PSNR 低 0.76 dB。这次四种方案都耗时超过 10 秒。PSS 会按比例分摊共享内存，和上面单路 720p 的峰值 RSS 分开看。
+
+v0.3.0 的纯 Go 优化与默认参数调整后的复测数据、VA-API 硬件实测与码流兼容性说明见 [PERFORMANCE.md](PERFORMANCE.md)。
 
 下表还列出联犀迁出前的 1080p30 文件测试。每行使用同一平台、同一输入。CPU 时间累计各线程用时，输出大小和亮度 PSNR 的差值均以 FFmpeg 为基准。
 
@@ -51,11 +54,11 @@
 
 **10 分钟文件**的纯 Go 路径实际耗时 342.22 秒，CPU 时间比 FFmpeg 少约 2%。该次使用了 `avsvr` 的编码参数和 PGO 构建配置。**RK3576 硬件短测**实际耗时 3.971 秒，FFmpeg/libx264 为 7.244 秒，硬件输出更大，不能据此推断同画质性能。
 
-[查看完整压测、独立库复测和复现步骤](PERFORMANCE.md) · [查看 RK3576 自动选择示例](#rk3576-自动硬件加速)
+[查看完整压测、独立库复测和复现步骤](PERFORMANCE.md) · [查看自动硬件选择示例](#自动硬件加速)
 
 ## 快速上手
 
-使用 Go 1.25 或更高版本，在自己的项目里按[包路径](#能力矩阵)安装。纯 Go 转码用 `go get github.com/unitedrhino/video/h265/transcode@v0.2.0`，自动选择硬件用 `go get github.com/unitedrhino/video/h265/rkmpp@v0.2.0`。在代码中导入所需的包后，运行 `go mod tidy`。
+使用 Go 1.25 或更高版本，在自己的项目里按[包路径](#能力矩阵)安装。纯 Go 转码用 `go get github.com/unitedrhino/video/h265/transcode@v0.3.0`，自动选择硬件用 `go get github.com/unitedrhino/video/h265/rkmpp@v0.3.0` 或 `go get github.com/unitedrhino/video/h265/vaapi@v0.3.0`。在代码中导入所需的包后，运行 `go mod tidy`。
 
 想先看转码结果，可以在本仓库根目录运行下面的[短文件示例](examples/transcode/main.go)。它用纯 Go 一次读入自带的 10 帧样本，输出 1280×720 的 H.264 裸流。
 
@@ -201,7 +204,17 @@ if err := t.Err(); err != nil {
 - 含 B 帧的码流可能要等到后续输入才有画面。启用**异步编码** `AsyncEncode` 时，最多有一幅图像正在编码。开启 `NotifyCompletion` 后，可在 `AsyncCompletion` 通知到达时调用 `TryReapTagged` 取回结果。
 - **流结束时**，用 `FlushTagged` 取回带标签的尾帧，再检查 `Err`。排空后如需处理新流，请创建新实例。
 
-### RK3576 自动硬件加速
+#### v0.3.0 默认行为变化与兼容性
+
+从 v0.3.0 起，`Options` 的默认输出码流与 v0.2.0 **不同**，升级后用相同参数编码的产物不能逐字节复现旧版本：
+
+- **环路去块默认开启**。`Options.Deblock bool` 改为 `DisableDeblock bool`：零值在所有速度档启用修复时序后的 H.264 环路去块滤波，提升重建参考帧质量与码率效率；置 `DisableDeblock: true` 可恢复 v0.2.0 速度档 8/10 不去块的历史行为。
+- **P 帧量化混合默认开启**。`CABAC` 且 `QPInter` 高于 `QP` 时，每 4 个 P 帧的首帧使用 `QPInter-1` 编码，以约 1~2% 码率增量换取更接近 FFmpeg 同码率的画质；置 `DisablePFrameQPMix: true` 可固定所有 P 帧使用 `QPInter`。
+- **直接调用 `h264enc` 的接口不变**：`RunParam.Deblock` 仍为原有 bool 语义（显式启用去块）。
+
+画质对照（与 FFmpeg/libx264 比较输出大小与亮度 PSNR）：1080p testsrc2×300 帧 10,173,757 B/47.170 dB（FFmpeg 9,939,679 B/47.520 dB，+2.36%/−0.350 dB）；720p×300 帧 4,979,379 B/45.898 dB（5,031,982 B/46.292 dB，−1.05%/−0.395 dB）；真实素材 1,800 帧 11,015,030 B/47.336 dB（11,134,756 B/47.313 dB，−1.08%/+0.023 dB）。三素材的输出大小差均在 ±5% 内、PSNR 差均在 0.5 dB 内。
+
+### 自动硬件加速
 
 从 `v0.2.0` 起，用 `rkmpp.NewAuto` 即可自动选择硬件或软件。传入流的实际显示宽高，让转码器在接收首帧前验证本路会话。`transcode.New` 始终使用纯 Go，`rkmpp.New` 始终请求硬件。
 
@@ -245,6 +258,32 @@ func convert(aus [][]hevc.NALUnit, emit func([]transcode.TaggedAU) error) error 
 - **诊断选择**。`tc.FallbackReason == nil` 表示选中了 MPP。`rkmpp.Probe()` 可单独查询型号、动态库路径和 SHA-256。进程缓存首次探测结果，指纹仅供诊断。MPP 使用 GOP 和固定 QP，软件路径使用完整的 `transcode.Options`。
 - **交付与恢复**。每幅在途图片使用唯一标签，输出可能延迟或为空。宽高均为 `0` 时，初始化延迟到输入阶段。此时出现的初始化错误及运行中错误由调用方处理。直播服务应释放旧实例，从下一个带参数集的完整随机访问帧用 `transcode.New` 恢复。联犀 `avsvr` 已在 Worker 内处理这一过程。
 
+### VA-API 自动硬件加速（v0.3.0）
+
+`vaapi.NewAuto` 在 Linux x86_64/ARM64 上通过标准 VA-API（libva + DRM render node）自动选择硬件或软件，接口形态与 `rkmpp` 一致（`Probe`/`New`/`NewAuto`/`Transcoder`/`Stream`/`FallbackReason`），同样无 cgo：
+
+```go
+import (
+	"log"
+
+	"github.com/unitedrhino/video/h265/transcode"
+	"github.com/unitedrhino/video/h265/vaapi"
+)
+
+tc, err := vaapi.NewAuto(transcode.Options{GOP: 60, QP: 28, CABAC: true}, 1920, 1080)
+if err != nil {
+	return err
+}
+defer tc.Discard()
+if tc.FallbackReason != nil {
+	log.Printf("使用纯 Go，VA-API 不可用的原因为 %v", tc.FallbackReason)
+}
+```
+
+- **默认选择规则**。x86_64/ARM64 Linux 优先探测 VA-API；RK 平台（如 RK3576）没有 VA-API 驱动，应使用 [`rkmpp`](#自动硬件加速)——即使误调 `vaapi.NewAuto`，探测也会失败并回退纯 Go，不会产生假硬件输出。非 Linux 平台为明确返回 `ErrUnsupported` 的 stub，`NewAuto` 直接走软件。
+- **探测与回退**。`vaapi.Probe()` 扫描 DRM 设备（可用 `VAAPI_DRM_DEVICE` 显式指定）、加载 `libva.so.2`/`libva-drm.so.2`、查询 HEVC Main VLD 解码与 H.264 Main 编码入口，并真实创建销毁一次会话。探测失败、设备繁忙或初始化失败都会回退纯 Go，`FallbackReason` 保留原因。硬件路径使用 `Options` 的 GOP 和固定 QP，软件路径使用完整 `transcode.Options`。
+- **已验证范围**。真机验证为 AMD Renoir（VCN 2.0）+ libva 2.23/mesa radeonsi 的 1080p 300 帧硬件转码，输出 8,600,573 B、Y-PSNR 46.652 dB，Main profile 300 帧独立解码通过（数据见 [PERFORMANCE.md](PERFORMANCE.md)）。Intel iHD 驱动、4K、10-bit、动态分辨率中途变更等场景未实测。
+
 ## 能力矩阵
 
 导入路径以 `github.com/unitedrhino/video/` 开头。下表列出各包的格式支持和关键参数，硬件实测范围见[已知限制](#已知限制)。
@@ -256,10 +295,11 @@ func convert(aus [][]hevc.NALUnit, emit func([]transcode.TaggedAU) error) error 
 | [`h265/hevc`](h265/hevc) 解码 | 8–16 位，4:2:0、4:2:2、4:4:4 或单色。支持 B 帧、PCM、无损、缩放列表和部分范围扩展 | 支持 tiles 和波前并行。按显示顺序使用图像，读完后调用 `Picture.Release` |
 | [`h265/hevc`](h265/hevc) 编码 | 8–12 位，帧内 IDR，支持去块滤波、SAO、波前并行和 PCM 无损 | 高于 8 位时使用 `Y16`、`Cb16`、`Cr16` 平面。启用 `Lossless` 时忽略 `QP` |
 | [`h265/heic`](h265/heic) | HEVC 编码的 HEIF 图片和序列，支持透明通道、网格分块和色彩信息 | `DecodeConfig` 仅读尺寸和颜色模型，`DecodeThumbnail` 读取内嵌缩略图。静态图片编码支持 8–12 位 |
-| [`h265/transcode`](h265/transcode) | 将高位深、4:2:2、4:4:4 或单色输入转为 8 位 YUV420，再编码为 H.264 | 可选流水线和异步编码。开启 `CABAC` 且画面像素数达到 1280×720 时输出 Main，否则输出 Baseline |
+| [`h265/transcode`](h265/transcode) | 将高位深、4:2:2、4:4:4 或单色输入转为 8 位 YUV420，再编码为 H.264 | 可选流水线和异步编码。开启 `CABAC` 且画面像素数达到 1280×720 时输出 Main，否则输出 Baseline。v0.3.0 起默认开启去块与 P 帧量化混合，可用 `DisableDeblock`/`DisablePFrameQPMix` 关闭 |
 | [`h265/rkmpp`](h265/rkmpp) | RK3576 MPP 硬解 HEVC、硬编 H.264 Main | `Probe` 检查可用性，`New` 固定硬件，`NewAuto` 自动选择。硬件使用 `GOP` 和固定 `QP` |
+| [`h265/vaapi`](h265/vaapi) | Linux VA-API 硬解 HEVC Main、硬编 H.264 Main，purego 无 cgo | `Probe` 检查可用性，`New` 固定硬件，`NewAuto` 自动选择并回退软件。硬件使用 `GOP` 和固定 `QP`；仅 Linux amd64/arm64 |
 
-**SIMD 加速**覆盖 `h264enc` 的 amd64 和 arm64 路径，以及 `hevc` 的 amd64（AVX2/AVX-512）、arm64（NEON）和 riscv64（RVV，`GORISCV64=rva23u64`）路径。使用 `-tags noasm` 可切换到标量实现。
+**SIMD 加速**覆盖 `h264enc` 的 amd64 和 arm64 路径，以及 `hevc` 的 amd64（AVX2/AVX-512，含 SAO 与运动补偿）、arm64（NEON）和 riscv64（RVV，`GORISCV64=rva23u64`）路径。使用 `-tags noasm` 可切换到标量实现。
 
 **HEVC 解码器**通过了 JCT-VC HEVC v1 一致性套件的逐字节比对。遇到不支持的跨分量预测、RDPCM 或 CABAC 旁路对齐等工具时会返回错误。详见[包说明](h265/doc.go)和[上游文档](h265/README-upstream.md)。
 
@@ -278,8 +318,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 ```
 
 - `h265/hevc/testdata` 内置 JCT-VC 一致性套件与回归流，`h265/heic/testdata` 内置 HEIC 解码素材；测试不依赖外网。
-- 与 FFmpeg/dec265 的交叉仲裁测试在工具可用时自动执行，缺失时跳过；`rkmpp` 硬件测试默认跳过。
+- 与 FFmpeg/dec265 的交叉仲裁测试在工具可用时自动执行，缺失时跳过；`rkmpp` 与 `vaapi` 硬件测试默认跳过。
 - `h264enc`/`h265/transcode` 的码流确定性、并行 slice 一致性、独立解码回环、Tag/Meta 与异步收割均有回归覆盖。
+- 基准测试标称使用 Go 1.27.5 工具链（库 `go.mod` 仍为 go1.25.0）；构建与测试全程 `CGO_ENABLED=0`。
 
 ## 已知限制
 
@@ -287,22 +328,24 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 - **`h264enc`**：仅 I/P 帧，不含 B 帧、High profile、SVC；`CABAC` 为 Main profile 可选路径。
 - **`hevc` 编码器**：仅 intra-only IDR，不做帧间预测；高位深/色度组合的已知上游限制见 `h265/doc.go`。
 - **`rkmpp`** 的硬件实测范围为 Linux ARM64、RK3576、MPP 1.3.9、1080p30、8-bit 4:2:0、固定 QP。系统须提供 MPP 共享库（如 `librockchip_mpp.so.1`）并允许访问 `/dev/mpp_service` 等设备节点。其他 RK 型号、4K、10-bit、4:2:2/4:4:4 和动态分辨率均不在支持范围内。原生库崩溃或永久阻塞无法在进程内自动恢复。
-- **纯 Go 性能**：`h265/transcode` 的吞吐取决于目标 CPU 与 `Options`；实时 1080p 场景请按目标设备实测选择 `CABAC`/`SliceCount`/`EncodeSpeed`/`AsyncEncode` 等参数。
+- **`vaapi`** 的硬件实测范围为 Linux x86_64、AMD Renoir（VCN 2.0）、libva 2.23、1080p30、8-bit 4:2:0、HEVC Main VLD + H.264 Main EncSlice、固定 QP。系统须提供 `libva.so.2`/`libva-drm.so.2` 和 DRM render node 访问权限。Intel iHD 驱动、4K、10-bit、Main10、动态分辨率中途变更与长时间多路并发未实测。非 Linux 平台构建通过 stub 明确不支持。
+- **纯 Go 性能**：`h265/transcode` 的吞吐取决于目标 CPU 与 `Options`；实时 1080p 场景请按目标设备实测选择 `CABAC`/`SliceCount`/`EncodeSpeed`/`AsyncEncode` 等参数。v0.3.0 默认去块会带来小幅 CPU 增量，实测见 [PERFORMANCE.md](PERFORMANCE.md)。
 
 ## 依赖与致谢
 
-- [ebitengine/purego](https://github.com/ebitengine/purego)（Apache-2.0）— `rkmpp` 纯 Go 动态库绑定
+- [ebitengine/purego](https://github.com/ebitengine/purego)（Apache-2.0）— `rkmpp`、`vaapi` 纯 Go 动态库绑定
 - [golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys)（BSD-3-Clause）— CPU 特性检测
 - [gen2brain/h265](https://github.com/gen2brain/h265)（MIT）— `h265/hevc`、`h265/heic` 上游实现；解码器源自 [rust_h265](https://github.com/roticv/rust_h265) 与 [oxideav-h265](https://github.com/OxideAV/oxideav-h265) 的纯 Go 移植
 - [lieff/minih264](https://github.com/lieff/minih264)（CC0）— `h264/h264enc` 基础实现
 - [oneam/h264bsd](https://github.com/oneam/h264bsd) / AOSP（Apache-2.0）— `h264/h264dec` 基础实现
-- Rockchip MPP — 硬件转码运行时动态库（不在本仓库分发）
+- [shibukawa/hwmediacodec](https://github.com/shibukawa/hwmediacodec)（Apache-2.0，源码裁剪，见 [NOTICE](h265/vaapi/NOTICE.md)）— `h265/vaapi` VA-API 引擎基础
+- Rockchip MPP、libva/libva-drm — 硬件转码运行时动态库（不在本仓库分发）
 
 ## 许可
 
 本仓库顶层代码采用 [Apache-2.0](LICENSE)。各子目录保留其上游许可与版权声明：
 
-- `h265/`：[MIT](h265/LICENSE)，保留 gen2brain/h265、rust_h265、oxideav-h265 等上游版权声明，详见 [h265/README-upstream.md](h265/README-upstream.md)
+- `h265/`：[MIT](h265/LICENSE)，保留 gen2brain/h265、rust_h265、oxideav-h265 等上游版权声明，详见 [h265/README-upstream.md](h265/README-upstream.md)。`h265/vaapi/internal/hwva` 裁剪自 [hwmediacodec](https://github.com/shibukawa/hwmediacodec)（[Apache-2.0](h265/vaapi/LICENSE-hwmediacodec)，含独立 [NOTICE](h265/vaapi/NOTICE.md)）
 - `h264/`：解码器继承 AOSP/h264bsd [Apache-2.0](h264/LICENSE-APACHE-2.0.md)，编码器继承 minih264 [CC0](h264/LICENSE-CC0)
 
 > HEVC 受多项专利池及独立权利人专利保护。本软件仅提供编解码实现，不授予任何 HEVC 专利许可；分发或使用前请自行评估所需的专利许可。

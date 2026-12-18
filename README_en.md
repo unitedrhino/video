@@ -4,21 +4,22 @@
   <a href="README.md">简体中文</a> | <a href="README_en.md">English</a>
 </p>
 
-**A pure-Go video library for real-time H.265 → H.264 transcoding, H.264 and H.265 encoding and decoding, HEIC images, and RK3576 hardware acceleration.**
+**A pure-Go video library for real-time H.265 → H.264 transcoding, H.264 and H.265 encoding and decoding, HEIC images, and hardware acceleration via RK3576 MPP or Linux VA-API.**
 
-`video` started in the UnitedRhino IoT platform's `share` module. You can embed it in a Go service or edge gateway, build with `CGO_ENABLED=0`, and run without an FFmpeg process. Hardware acceleration requires the system Rockchip MPP shared library and access to the device nodes.
+`video` started in the UnitedRhino IoT platform's `share` module. You can embed it in a Go service or edge gateway, build with `CGO_ENABLED=0`, and run without an FFmpeg process. The library uses no cgo. Hardware acceleration requires the system Rockchip MPP or libva shared library and access to the device nodes.
 
-[Feature guide](#feature-guide) · [Quick start](#quick-start) · [RK3576 acceleration](#automatic-rk3576-acceleration) · [FFmpeg benchmarks](PERFORMANCE.md) · [Capability matrix](#capability-matrix)
+[Feature guide](#feature-guide) · [Quick start](#quick-start) · [Automatic hardware acceleration](#automatic-hardware-acceleration) · [FFmpeg benchmarks](PERFORMANCE.md) · [Capability matrix](#capability-matrix)
 
 ## Feature guide
 
-If a camera sends H.265 and the player only accepts H.264, use `transcode.New` for software transcoding. Choose `rkmpp.NewAuto` to let the same program prefer hardware on RK3576 devices. If you only need pictures for analysis, use the decoder directly.
+If a camera sends H.265 and the player only accepts H.264, use `transcode.New` for software transcoding. Choose `rkmpp.NewAuto` to let the same program prefer MPP hardware on RK3576 devices, or `vaapi.NewAuto` to prefer VA-API hardware on x86_64/ARM64 Linux. If you only need pictures for analysis, use the decoder directly.
 
 | Task | Input → output | Go API | What to expect |
 |---|---|---|---|
 | Support H.264 players | H.265 Annex-B → H.264 Annex-B | [`transcode.New`](h265/transcode) + `Feed` | Accepts HEVC with B frames and emits I/P frames. Call `Flush` at end of stream |
 | Track frame timestamps | One HEVC picture and tag → H.264 frame with the original tag | [`FeedTagged` / `FeedAU`](h265/transcode/transcode.go) | Submit one picture per call. Use `Tag` to look up its timestamp after reordering |
 | Accelerate transcoding on RK3576 | H.265 → MPP decode and encode → H.264 | [`rkmpp.NewAuto`](h265/rkmpp/auto.go) | Linux ARM64. Falls back to pure Go if probing or preallocation at known dimensions fails. Callers handle runtime errors |
+| Accelerate transcoding on VA-API devices | H.265 → VA-API decode and encode → H.264 | [`vaapi.NewAuto`](h265/vaapi/vaapi.go) | Linux x86_64/ARM64. Probes HEVC Main VLD decode and H.264 Main encode sessions, and falls back to pure Go when unavailable |
 | Extract H.264 pictures | H.264 Annex-B → 8-bit YUV420 | [`h264dec.H264bsdDecodeInternal`](h264/h264dec) | Baseline/CAVLC I/P frames only. Main/CABAC inputs are unsupported |
 | Encode raw pictures as H.264 | 8-bit YUV420 → H.264 Annex-B | [`h264enc.NewEncoder`](h264/h264enc) + `EncodeFrame` | Baseline/CAVLC by default, optional Main/CABAC. Outputs I/P frames |
 | Extract H.265 pictures | HEVC NAL units → `hevc.Picture` values in display order | [`hevc.Decoder.DecodeNAL`](h265/hevc/decoder.go) | Accepts 8–16-bit input. Call `Flush` at end of stream to drain reordered pictures |
@@ -29,7 +30,7 @@ If a camera sends H.265 and the player only accepts H.264, use `transcode.New` f
 
 ### How UnitedRhino uses video
 
-- For **camera previews**, `avsvr` transcodes for clients that need H.264. If MPP fails at runtime, the service releases the old instance and restarts software transcoding at the next complete random access point with parameter sets.
+- For **camera previews**, `avsvr` transcodes for clients that need H.264. If a hardware backend fails at runtime, the service releases the old instance and restarts software transcoding at the next complete random access point with parameter sets.
 - For **video call snapshots**, `imsvr` uses `h264dec` to decode compatible H.264 frames to YUV420. The service then resizes the pictures and encodes JPEGs for visual analysis.
 
 **Annex-B** denotes a video elementary stream with start codes between NAL units. For RTSP or MP4 input, the application first extracts video data from RTP packets or the container. It also handles output muxing and audio/video sync. Pair this library with [unitedrhino/audio](https://github.com/unitedrhino/audio) for audio codecs, resampling, and audio timestamps.
@@ -38,7 +39,7 @@ If a camera sends H.265 and the player only accepts H.264, use `transcode.New` f
 
 **Standalone test** with the bundled 720p clip on four logical CPUs, four runs per encoder. The outputs differed in size by 0.86%. Median wall time was 3.856 s for Go and 2.654 s for FFmpeg/libx264. Median peak RSS was 38.5 MiB and 136.2 MiB, respectively. Both outputs decoded to all 300 frames.
 
-The **[four-stream 1080p30 benchmark](benchmarks/1080p/)** includes direct calls to FFmpeg libraries. Four independent pipelines processed the same ten-second synthetic clip on four logical CPUs. In the two single-process runs, Go and FFmpeg/libx264 took a median 23.10 s and 13.36 s respectively. Median sampled peak PSS was 212.4 MiB for Go and 320.6 MiB for FFmpeg. Go output was 0.76% larger with 0.76 dB lower luma PSNR. All four configurations took longer than ten seconds. PSS apportions shared pages, so keep these results separate from the single-stream 720p peak RSS figures.
+The **[four-stream 1080p30 benchmark](benchmarks/1080p/)** includes direct calls to FFmpeg libraries. Four independent pipelines processed the same ten-second synthetic clip on four logical CPUs. In the two single-process runs, Go and FFmpeg/libx264 took a median 23.10 s and 13.36 s respectively. Median sampled peak PSS was 212.4 MiB for Go and 320.6 MiB for FFmpeg. Go output was 0.76% larger with 0.76 dB lower luma PSNR. All four configurations took longer than ten seconds. PSS apportions shared pages, so keep these results separate from the single-stream 720p peak RSS figures. For the v0.3.0 re-measurement after the pure-Go optimizations and default changes, VA-API hardware results, and stream compatibility notes, see [PERFORMANCE.md](PERFORMANCE.md).
 
 The table also includes 1080p30 file tests from before the library was extracted. Each row compares the same input on the same platform. CPU time sums work across threads. Size and luma PSNR deltas use FFmpeg as the reference.
 
@@ -51,11 +52,11 @@ The table also includes 1080p30 file tests from before the library was extracted
 
 **The ten-minute file** took 342.22 s of wall time in pure Go, with about 2% less CPU time than FFmpeg. The build used the `avsvr` encoding settings and a profile for Go's profile-guided optimization (PGO). **The short RK3576 hardware run** took 3.971 s of wall time versus 7.244 s for FFmpeg/libx264. The larger hardware output and unmatched quality limit this comparison.
 
-[Results, standalone measurements and reproduction steps](PERFORMANCE.md) · [Automatic RK3576 acceleration](#automatic-rk3576-acceleration)
+[Results, standalone measurements and reproduction steps](PERFORMANCE.md) · [Automatic hardware acceleration](#automatic-hardware-acceleration)
 
 ## Quick start
 
-With Go 1.25 or later, install the [package you need](#capability-matrix) in your own project. Run `go get github.com/unitedrhino/video/h265/transcode@v0.2.0` for pure-Go transcoding or `go get github.com/unitedrhino/video/h265/rkmpp@v0.2.0` for automatic hardware selection. Import the packages in your code, then run `go mod tidy`.
+With Go 1.25 or later, install the [package you need](#capability-matrix) in your own project. Run `go get github.com/unitedrhino/video/h265/transcode@v0.3.0` for pure-Go transcoding, `go get github.com/unitedrhino/video/h265/rkmpp@v0.3.0` for RK3576 hardware selection, or `go get github.com/unitedrhino/video/h265/vaapi@v0.3.0` for VA-API hardware selection. Import the packages in your code, then run `go mod tidy`.
 
 To try transcoding, run this [short file example](examples/transcode/main.go) from the repository root. It reads the bundled 10-frame clip into memory and writes a 1280×720 H.264 elementary stream using pure Go.
 
@@ -199,7 +200,17 @@ For live video, use one instance per stream and submit data serially. An access 
 - Streams with B frames may need more input before a picture is ready. For **asynchronous encoding**, `AsyncEncode` keeps at most one encode in flight. Enable `NotifyCompletion` to receive `AsyncCompletion` notifications, then call `TryReapTagged` to retrieve available results.
 - **At end of stream**, call `FlushTagged` to drain the remaining tagged frames, then check `Err`. Create a new instance for the next stream.
 
-### Automatic RK3576 acceleration
+#### v0.3.0 default changes and compatibility
+
+From v0.3.0 the default `Options` produce a **different bitstream** than v0.2.0; identical parameters no longer reproduce the old bytes:
+
+- **Loop deblocking is on by default**. `Options.Deblock bool` became `DisableDeblock bool`: the zero value enables fixed-timing H.264 in-loop deblocking at every speed preset, improving reconstructed reference quality and rate efficiency. Set `DisableDeblock: true` to restore the v0.2.0 behavior of speed presets 8/10.
+- **P-frame QP mixing is on by default**. When `CABAC` is on and `QPInter` is higher than `QP`, the first of every four P frames uses `QPInter-1`, trading roughly 1–2% more bits for luma PSNR closer to FFmpeg at the same size. Set `DisablePFrameQPMix: true` to use `QPInter` for every P frame.
+- **The direct `h264enc` API is unchanged**: `RunParam.Deblock` keeps its existing bool semantics (explicitly enable deblocking).
+
+Quality comparison against FFmpeg/libx264 (output size and luma PSNR): 1080p testsrc2 ×300 frames 10,173,757 B/47.170 dB (FFmpeg 9,939,679 B/47.520 dB, +2.36%/−0.350 dB); 720p ×300 frames 4,979,379 B/45.898 dB (5,031,982 B/46.292 dB, −1.05%/−0.395 dB); real footage 1,800 frames 11,015,030 B/47.336 dB (11,134,756 B/47.313 dB, −1.08%/+0.023 dB). All three stay within ±5% size and 0.5 dB PSNR of FFmpeg.
+
+### Automatic hardware acceleration
 
 Starting with `v0.2.0`, `rkmpp.NewAuto` selects hardware or software for each stream. Pass the actual display dimensions to open the sessions before the first frame. `transcode.New` always uses pure Go. `rkmpp.New` always requests hardware.
 
@@ -243,6 +254,32 @@ func convert(aus [][]hevc.NALUnit, emit func([]transcode.TaggedAU) error) error 
 - **Diagnostics**. `tc.FallbackReason == nil` indicates MPP selection. `rkmpp.Probe()` reports the SoC, library path and SHA-256. The process caches its first probe result. The hash is diagnostic only. MPP uses GOP and a fixed QP. The software backend uses the full `transcode.Options`.
 - **Output and recovery**. Use a unique tag per in-flight picture. Output may be delayed or empty. Setting both dimensions to `0` defers initialization until input arrives. Callers handle errors from deferred initialization and subsequent processing. A live service can discard the failed instance and restart with `transcode.New` at the next complete random access point with parameter sets. UnitedRhino's `avsvr` worker handles this recovery.
 
+### VA-API automatic hardware acceleration (v0.3.0)
+
+On Linux x86_64/ARM64, `vaapi.NewAuto` selects hardware or software through standard VA-API (libva + DRM render nodes). The API mirrors `rkmpp` (`Probe`/`New`/`NewAuto`/`Transcoder`/`Stream`/`FallbackReason`) and likewise uses no cgo:
+
+```go
+import (
+	"log"
+
+	"github.com/unitedrhino/video/h265/transcode"
+	"github.com/unitedrhino/video/h265/vaapi"
+)
+
+tc, err := vaapi.NewAuto(transcode.Options{GOP: 60, QP: 28, CABAC: true}, 1920, 1080)
+if err != nil {
+	return err
+}
+defer tc.Discard()
+if tc.FallbackReason != nil {
+	log.Printf("Using pure Go because VA-API is unavailable (%v)", tc.FallbackReason)
+}
+```
+
+- **Selection rules**. Linux amd64/arm64 probes VA-API first. RK platforms (such as RK3576) ship no VA-API driver and should use [`rkmpp`](#automatic-hardware-acceleration); calling `vaapi.NewAuto` there fails the probe and falls back to pure Go, never producing fake hardware output. Non-Linux platforms build as stubs that return `ErrUnsupported`, and `NewAuto` uses software directly.
+- **Probe and fallback**. `vaapi.Probe()` scans DRM devices (set `VAAPI_DRM_DEVICE` to pin one), loads `libva.so.2`/`libva-drm.so.2`, checks the HEVC Main VLD decode and H.264 Main encode entry points, and creates and destroys a real session. Probe, device-busy, or initialization failures fall back to pure Go with the reason in `FallbackReason`. Hardware uses the `Options` GOP and fixed QP; software uses the full `transcode.Options`.
+- **Verified scope**. Hardware was verified on AMD Renoir (VCN 2.0) with libva 2.23/mesa radeonsi: a 1080p 300-frame hardware transcode produced 8,600,573 B at Y-PSNR 46.652 dB, decoding independently as Main profile (see [PERFORMANCE.md](PERFORMANCE.md)). Intel iHD drivers, 4K, 10-bit, mid-stream resolution changes, and long multi-stream runs are untested.
+
 ## Capability matrix
 
 Prefix each path with `github.com/unitedrhino/video/` when importing a package. See [known limitations](#known-limitations) for the tested hardware configurations.
@@ -254,8 +291,9 @@ Prefix each path with `github.com/unitedrhino/video/` when importing a package. 
 | [`h265/hevc`](h265/hevc) decode | 8–16 bits, 4:2:0, 4:2:2, 4:4:4, or monochrome. Supports B frames, PCM, lossless coding, scaling lists, and selected range extensions | Supports tiles and wavefront parallelism. Consume pictures in display order, then call `Picture.Release` |
 | [`h265/hevc`](h265/hevc) encode | 8–12 bits, intra-only IDR, deblocking, SAO, wavefront parallelism, and lossless PCM | Supply `Y16`, `Cb16`, and `Cr16` planes above 8 bits. `Lossless` ignores `QP` |
 | [`h265/heic`](h265/heic) | HEVC-coded HEIF images and sequences, alpha, grid tiles, and color information | `DecodeConfig` reads dimensions and color model only. `DecodeThumbnail` reads an embedded thumbnail. Still image encoding supports 8–12 bits |
-| [`h265/transcode`](h265/transcode) | Converts high-bit-depth, 4:2:2, 4:4:4, or monochrome input to 8-bit YUV420 before H.264 encoding | Supports pipelining and asynchronous encoding. Outputs Main when `CABAC` is enabled and the pixel count is at least 1280×720. Otherwise it outputs Baseline |
+| [`h265/transcode`](h265/transcode) | Converts high-bit-depth, 4:2:2, 4:4:4, or monochrome input to 8-bit YUV420 before H.264 encoding | Supports pipelining and asynchronous encoding. Outputs Main when `CABAC` is enabled and the pixel count is at least 1280×720. Otherwise it outputs Baseline. Since v0.3.0 deblocking and P-frame QP mixing are on by default; disable with `DisableDeblock`/`DisablePFrameQPMix` |
 | [`h265/rkmpp`](h265/rkmpp) | RK3576 MPP hardware HEVC decoding and H.264 Main encoding | `Probe` checks availability, `New` requests hardware only, and `NewAuto` selects a backend. Hardware uses `GOP` and a fixed `QP` |
+| [`h265/vaapi`](h265/vaapi) | Linux VA-API hardware HEVC Main decoding and H.264 Main encoding through purego, no cgo | `Probe` checks availability, `New` requests hardware only, and `NewAuto` selects a backend with software fallback. Hardware uses `GOP` and a fixed `QP`; Linux amd64/arm64 only |
 
 **SIMD acceleration** is available in `h264enc` on amd64 and arm64, and in `hevc` on amd64 (AVX2/AVX-512), arm64 (NEON), and riscv64 (RVV with `GORISCV64=rva23u64`). Build with `-tags noasm` for scalar implementations.
 
@@ -272,8 +310,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 ```
 
 - `h265/hevc/testdata` bundles the JCT-VC conformance suite and regression streams; `h265/heic/testdata` bundles HEIC fixtures. Tests need no network.
-- Cross-checks against FFmpeg/dec265 run automatically when those tools are available and skip otherwise; `rkmpp` hardware tests are skipped by default.
+- Cross-checks against FFmpeg/dec265 run automatically when those tools are available and skip otherwise; `rkmpp` and `vaapi` hardware tests are skipped by default.
 - Deterministic streams, parallel-slice consistency, independent-decode round trips, Tag/Meta, and async harvesting are covered by regression tests.
+- Benchmarks nominally use the Go 1.27.5 toolchain (the library `go.mod` stays at go1.25.0); builds and tests always run with `CGO_ENABLED=0`.
 
 ## Known limitations
 
@@ -281,22 +320,24 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 - **`h264enc`**: I/P frames only; no B frames, High profile, or SVC. `CABAC` is the optional Main profile path.
 - **`hevc` encoder**: intra-only IDR with no inter prediction; known upstream limitations for high-bit-depth/chroma combinations are documented in `h265/doc.go`.
 - **`rkmpp`** hardware testing covers Linux ARM64, RK3576, MPP 1.3.9, 1080p30, 8-bit 4:2:0 and fixed QP. The host must supply the MPP shared library (such as `librockchip_mpp.so.1`) and access to device nodes including `/dev/mpp_service`. Other RK models, 4K, 10-bit, 4:2:2/4:4:4 and dynamic resolution are outside the supported scope. Native crashes or permanent hangs cannot trigger an in-process fallback.
-- **Pure-Go performance**: throughput depends on the target CPU and `Options`; benchmark on the target device and tune `CABAC`, `SliceCount`, `EncodeSpeed`, and `AsyncEncode` for real-time 1080p workloads.
+- **`vaapi`** hardware testing covers Linux x86_64, AMD Renoir (VCN 2.0), libva 2.23, 1080p30, 8-bit 4:2:0, HEVC Main VLD + H.264 Main EncSlice, fixed QP. The host must supply `libva.so.2`/`libva-drm.so.2` and access to a DRM render node. Intel iHD drivers, 4K, 10-bit, Main10, mid-stream resolution changes and long multi-stream runs are untested. Non-Linux platforms build as stubs that report no support.
+- **Pure-Go performance**: throughput depends on the target CPU and `Options`; benchmark on the target device and tune `CABAC`, `SliceCount`, `EncodeSpeed`, and `AsyncEncode` for real-time 1080p workloads. The v0.3.0 default deblocking costs a small CPU increment; see [PERFORMANCE.md](PERFORMANCE.md).
 
 ## Dependencies and acknowledgements
 
-- [ebitengine/purego](https://github.com/ebitengine/purego) (Apache-2.0) — pure-Go dynamic library binding for `rkmpp`
+- [ebitengine/purego](https://github.com/ebitengine/purego) (Apache-2.0) — pure-Go dynamic library binding for `rkmpp` and `vaapi`
 - [golang.org/x/sys](https://pkg.go.dev/golang.org/x/sys) (BSD-3-Clause) — CPU feature detection
 - [gen2brain/h265](https://github.com/gen2brain/h265) (MIT) — upstream for `h265/hevc` and `h265/heic`; decoder ports from [rust_h265](https://github.com/roticv/rust_h265) and [oxideav-h265](https://github.com/OxideAV/oxideav-h265)
 - [lieff/minih264](https://github.com/lieff/minih264) (CC0) — base for `h264/h264enc`
 - [oneam/h264bsd](https://github.com/oneam/h264bsd) / AOSP (Apache-2.0) — base for `h264/h264dec`
-- Rockchip MPP — runtime shared library for hardware transcoding (not bundled)
+- [shibukawa/hwmediacodec](https://github.com/shibukawa/hwmediacodec) (Apache-2.0, trimmed sources, see [NOTICE](h265/vaapi/NOTICE.md)) — base for the `h265/vaapi` engine
+- Rockchip MPP, libva/libva-drm — runtime shared libraries for hardware transcoding (not bundled)
 
 ## License
 
 Top-level code is licensed under [Apache-2.0](LICENSE). Subdirectories retain their upstream licenses and notices:
 
-- `h265/`: [MIT](h265/LICENSE), retaining gen2brain/h265, rust_h265, oxideav-h265 and other upstream notices; see [h265/README-upstream.md](h265/README-upstream.md)
+- `h265/`: [MIT](h265/LICENSE), retaining gen2brain/h265, rust_h265, oxideav-h265 and other upstream notices; see [h265/README-upstream.md](h265/README-upstream.md). `h265/vaapi/internal/hwva` is trimmed from [hwmediacodec](https://github.com/shibukawa/hwmediacodec) under [Apache-2.0](h265/vaapi/LICENSE-hwmediacodec) with its own [NOTICE](h265/vaapi/NOTICE.md)
 - `h264/`: decoder inherits AOSP/h264bsd [Apache-2.0](h264/LICENSE-APACHE-2.0.md); encoder inherits minih264 [CC0](h264/LICENSE-CC0)
 
 > HEVC is covered by patents held by several pools and independent holders. This software implements a codec and grants no HEVC patent rights; evaluate patent licensing before distribution or use.
