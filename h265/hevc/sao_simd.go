@@ -102,35 +102,28 @@ func saoBandRowSIMD8(dst, src []uint8, n, band int, offset *[4]int32, shift int,
 		}
 		mag[j] = v
 	}
-	// 32 像素 AVX-512 主循环：常量只在有足够长度时广播构造。
+	// 32 像素 AVX-512 主循环：用 32 项带符号偏移表 + VPERMW 一次查表，
+	// k∈[0,3] 取对应偏移、k≥4 取 0，再饱和加减并夹到 [0,255]。
 	if m >= 32 && archsimd.X86.AVX512() {
 		mv := archsimd.BroadcastUint16x32(mul)
 		bv := archsimd.BroadcastUint16x32(uint16(band))
 		b31 := archsimd.BroadcastUint16x32(31)
-		c255 := archsimd.BroadcastUint16x32(255)
-		ks := [4]archsimd.Uint16x32{
-			archsimd.BroadcastUint16x32(0), archsimd.BroadcastUint16x32(1),
-			archsimd.BroadcastUint16x32(2), archsimd.BroadcastUint16x32(3),
-		}
-		offs := [4]archsimd.Uint16x32{
-			archsimd.BroadcastUint16x32(mag[0]), archsimd.BroadcastUint16x32(mag[1]),
-			archsimd.BroadcastUint16x32(mag[2]), archsimd.BroadcastUint16x32(mag[3]),
-		}
-		for ; x+32 <= m; x += 32 {
-			v := archsimd.LoadUint8x32(src[x : x+32]).ExtendToUint16()
-			k := v.MulHigh(mv).Sub(bv).And(b31)
-			out := v
-			for j := range 4 {
-				var sel archsimd.Uint16x32
-				if neg[j] {
-					sel = v.SubSaturated(offs[j])
-				} else {
-					sel = v.AddSaturated(offs[j])
-				}
-				out = sel.Merge(out, k.Equal(ks[j]))
+		var table [32]int16
+		for j := range 4 {
+			if neg[j] {
+				table[j] = -int16(mag[j])
+			} else {
+				table[j] = int16(mag[j])
 			}
-			out = v.Merge(out, k.Greater(ks[3])).Min(c255)
-			out.SaturateToUint8().Store(dst[x : x+32])
+		}
+		tab := archsimd.LoadInt16x32Array(&table)
+		zero := archsimd.BroadcastInt16x32(0)
+		c255 := archsimd.BroadcastInt16x32(255)
+		for ; x+32 <= m; x += 32 {
+			vu := archsimd.LoadUint8x32(src[x : x+32]).ExtendToUint16()
+			k := vu.MulHigh(mv).Sub(bv).And(b31)
+			out := vu.AsInt16x32().Add(tab.Permute(k)).Max(zero).Min(c255)
+			out.AsUint16x32().SaturateToUint8().Store(dst[x : x+32])
 		}
 	}
 	// 16 像素 AVX2 主循环（旧 CPU 或不足 32 的尾段）。
