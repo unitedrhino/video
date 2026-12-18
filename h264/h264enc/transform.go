@@ -1,5 +1,7 @@
 package h264enc
 
+import "unsafe"
+
 // transform.go 变换与量化模块:残差的 4x4 整数正变换、Hadamard 变换、
 // 量化/反量化及重建残差叠加,对应 minih264e.h 行 6776-7554 的 PLAIN_C 标量实现。
 //
@@ -204,6 +206,7 @@ func FwdTransformResidual4x42(inp []uint8, pred []uint8, inpStride int, out []in
 // 输入为 FwdTransformResidual4x42 的转置布局输出,行变换按列读取
 // (pSrc[(i>>2)+k*4])以还原行序;列变换带 (h+32)>>6 的归一化移位。
 func TransformResidual4x4(pSrc []int16) {
+	arr := (*[16]int16)(unsafe.Pointer(unsafe.SliceData(pSrc)))
 	// 两遍变换融合：第一遍按行处理转置输入（pSrc[4r..4r+3]），每行 4 个
 	// 中间结果全部保留在寄存器（原 16 格 tmp 数组的 16 写 + 16 读消除）；
 	// 第二遍按分量序号 i 组合各行同位置中间量，原位写回并带 (x+32)>>6。
@@ -211,42 +214,42 @@ func TransformResidual4x4(pSrc []int16) {
 	// 行变换蝶形：原实现按转置输入读 pSrc[(i>>2)+k*4]（i>>2 = 行号 r），
 	// 即第 r 行输入为 pSrc[r], pSrc[r+4], pSrc[r+8], pSrc[r+12]，输出按
 	// 位置 0..3 对应原 tmp[4r..4r+3]。
-	a0, b0, c0, d0 := rowPass(int(pSrc[0]), int(pSrc[4]), int(pSrc[8]), int(pSrc[12]))
-	a1, b1, c1, d1 := rowPass(int(pSrc[1]), int(pSrc[5]), int(pSrc[9]), int(pSrc[13]))
-	a2, b2, c2, d2 := rowPass(int(pSrc[2]), int(pSrc[6]), int(pSrc[10]), int(pSrc[14]))
-	a3, b3, c3, d3 := rowPass(int(pSrc[3]), int(pSrc[7]), int(pSrc[11]), int(pSrc[15]))
+	a0, b0, c0, d0 := rowPass(int(arr[0]), int(arr[4]), int(arr[8]), int(arr[12]))
+	a1, b1, c1, d1 := rowPass(int(arr[1]), int(arr[5]), int(arr[9]), int(arr[13]))
+	a2, b2, c2, d2 := rowPass(int(arr[2]), int(arr[6]), int(arr[10]), int(arr[14]))
+	a3, b3, c3, d3 := rowPass(int(arr[3]), int(arr[7]), int(arr[11]), int(arr[15]))
 	g0_0 := a0 + a2
 	g1_0 := a0 - a2
 	g2_0 := (a1 >> 1) - a3
 	g3_0 := a1 + (a3 >> 1)
-	pSrc[0] = int16((g0_0 + g3_0 + 32) >> 6)
-	pSrc[4] = int16((g1_0 + g2_0 + 32) >> 6)
-	pSrc[8] = int16((g1_0 - g2_0 + 32) >> 6)
-	pSrc[12] = int16((g0_0 - g3_0 + 32) >> 6)
+	arr[0] = int16((g0_0 + g3_0 + 32) >> 6)
+	arr[4] = int16((g1_0 + g2_0 + 32) >> 6)
+	arr[8] = int16((g1_0 - g2_0 + 32) >> 6)
+	arr[12] = int16((g0_0 - g3_0 + 32) >> 6)
 	g0_1 := b0 + b2
 	g1_1 := b0 - b2
 	g2_1 := (b1 >> 1) - b3
 	g3_1 := b1 + (b3 >> 1)
-	pSrc[1] = int16((g0_1 + g3_1 + 32) >> 6)
-	pSrc[5] = int16((g1_1 + g2_1 + 32) >> 6)
-	pSrc[9] = int16((g1_1 - g2_1 + 32) >> 6)
-	pSrc[13] = int16((g0_1 - g3_1 + 32) >> 6)
+	arr[1] = int16((g0_1 + g3_1 + 32) >> 6)
+	arr[5] = int16((g1_1 + g2_1 + 32) >> 6)
+	arr[9] = int16((g1_1 - g2_1 + 32) >> 6)
+	arr[13] = int16((g0_1 - g3_1 + 32) >> 6)
 	g0_2 := c0 + c2
 	g1_2 := c0 - c2
 	g2_2 := (c1 >> 1) - c3
 	g3_2 := c1 + (c3 >> 1)
-	pSrc[2] = int16((g0_2 + g3_2 + 32) >> 6)
-	pSrc[6] = int16((g1_2 + g2_2 + 32) >> 6)
-	pSrc[10] = int16((g1_2 - g2_2 + 32) >> 6)
-	pSrc[14] = int16((g0_2 - g3_2 + 32) >> 6)
+	arr[2] = int16((g0_2 + g3_2 + 32) >> 6)
+	arr[6] = int16((g1_2 + g2_2 + 32) >> 6)
+	arr[10] = int16((g1_2 - g2_2 + 32) >> 6)
+	arr[14] = int16((g0_2 - g3_2 + 32) >> 6)
 	g0_3 := d0 + d2
 	g1_3 := d0 - d2
 	g2_3 := (d1 >> 1) - d3
 	g3_3 := d1 + (d3 >> 1)
-	pSrc[3] = int16((g0_3 + g3_3 + 32) >> 6)
-	pSrc[7] = int16((g1_3 + g2_3 + 32) >> 6)
-	pSrc[11] = int16((g1_3 - g2_3 + 32) >> 6)
-	pSrc[15] = int16((g0_3 - g3_3 + 32) >> 6)
+	arr[3] = int16((g0_3 + g3_3 + 32) >> 6)
+	arr[7] = int16((g1_3 + g2_3 + 32) >> 6)
+	arr[11] = int16((g1_3 - g2_3 + 32) >> 6)
+	arr[15] = int16((g0_3 - g3_3 + 32) >> 6)
 }
 
 // rowPass 一维整数变换蝶形（原行变换体）：输入 4 个系数，返回 4 个中间量。
@@ -468,38 +471,20 @@ func transform_add(out []uint8, outStride int, pred []uint8, q []quantT, side in
 				// 行基址乘法与逐像素索引重算。
 				pj := row*4*16 + col*4
 				oj := row*4*outStride + col*4
+				dq := &q[qi].dq
+				pb := unsafe.Pointer(unsafe.SliceData(pred))
+				ob := unsafe.Pointer(unsafe.SliceData(out))
 				for j := 0; j < 4; j++ {
-					predRow := pred[pj+j*16 : pj+j*16+4]
-					outRow := out[oj+j*outStride:][:4]
-					dq := &q[qi].dq
-					o0 := int(dq[j*4]) + int(predRow[0])
-					o1 := int(dq[j*4+1]) + int(predRow[1])
-					o2 := int(dq[j*4+2]) + int(predRow[2])
-					o3 := int(dq[j*4+3]) + int(predRow[3])
-					if o0 > 255 {
-						o0 = 255
-					} else if o0 < 0 {
-						o0 = 0
-					}
-					if o1 > 255 {
-						o1 = 255
-					} else if o1 < 0 {
-						o1 = 0
-					}
-					if o2 > 255 {
-						o2 = 255
-					} else if o2 < 0 {
-						o2 = 0
-					}
-					if o3 > 255 {
-						o3 = 255
-					} else if o3 < 0 {
-						o3 = 0
-					}
-					outRow[0] = uint8(o0)
-					outRow[1] = uint8(o1)
-					outRow[2] = uint8(o2)
-					outRow[3] = uint8(o3)
+					prow := unsafe.Add(pb, pj+j*16)
+					orow := unsafe.Add(ob, oj+j*outStride)
+					v0 := min(max(int(dq[j*4+0])+int(*(*uint8)(unsafe.Add(prow, 0))), 0), 255)
+					v1 := min(max(int(dq[j*4+1])+int(*(*uint8)(unsafe.Add(prow, 1))), 0), 255)
+					v2 := min(max(int(dq[j*4+2])+int(*(*uint8)(unsafe.Add(prow, 2))), 0), 255)
+					v3 := min(max(int(dq[j*4+3])+int(*(*uint8)(unsafe.Add(prow, 3))), 0), 255)
+					*(*uint8)(unsafe.Add(orow, 0)) = uint8(v0)
+					*(*uint8)(unsafe.Add(orow, 1)) = uint8(v1)
+					*(*uint8)(unsafe.Add(orow, 2)) = uint8(v2)
+					*(*uint8)(unsafe.Add(orow, 3)) = uint8(v3)
 				}
 			}
 			mask <<= 1
