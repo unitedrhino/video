@@ -760,44 +760,41 @@ func deblockPicture(enc *encoderT) {
 			h264eDeblockLuma(enc.dec.Yuv[0], enc.dec.Stride[0], par, lumaBase)
 
 			// 色度轮:按记录的色度 QP 三元组重算 alpha/beta/tc0。
-			// 仅存在非零边界强度时才有滤波消费这些参数;全零组(快路径下不会到达,
-			// 部分零组时逐组条件跳过)重算结果不被读取,整段条件化跳过输出不变。
-			if par.strength32[0]|par.strength32[1]|par.strength32[2]|par.strength32[3]|
-				par.strength32[4]|par.strength32[5]|par.strength32[6]|par.strength32[7] != 0 {
-				strength := deblockStrengthView(par)
-				qpThis := int(par.qpC[0])
-				qpLeft := int(par.qpC[1])
-				qpTop := int(par.qpC[2])
-				if par.strength32[0] != 0 {
-					qp := (qpLeft + qpThis + 1) >> 1
-					lut := &aTc0B[qp-10+deblockAlphaOfs]
-					par.alpha[0] = lut[0]
-					par.beta[0] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
-					for i := 0; i < 4; i++ {
-						par.tc0[i] = lut[strength[i]]
-					}
-				}
-				if par.strength32[4] != 0 {
-					qp := (qpTop + qpThis + 1) >> 1
-					lut := &aTc0B[qp-10+deblockAlphaOfs]
-					par.alpha[2] = lut[0]
-					par.beta[2] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
-					for i := 0; i < 4; i++ {
-						par.tc0[16+i] = lut[strength[16+i]]
-					}
-				}
-				lut := &aTc0B[qpThis-10+deblockAlphaOfs]
-				par.alpha[1] = lut[0]
-				par.alpha[3] = lut[0]
-				par.beta[1] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
-				par.beta[3] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
-				for i := 4; i < 16; i++ {
+			// parValid 为真的宏块在 dfRecordParams 已保证强度非全零，直接重算；
+			// 部分零组由 h264eDeblockChroma 逐组跳过，不消费对应参数。
+			strength := deblockStrengthView(par)
+			qpThis := int(par.qpC[0])
+			qpLeft := int(par.qpC[1])
+			qpTop := int(par.qpC[2])
+			if par.strength32[0] != 0 {
+				qp := (qpLeft + qpThis + 1) >> 1
+				lut := &aTc0B[qp-10+deblockAlphaOfs]
+				par.alpha[0] = lut[0]
+				par.beta[0] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+				for i := 0; i < 4; i++ {
 					par.tc0[i] = lut[strength[i]]
+				}
+			}
+			if par.strength32[4] != 0 {
+				qp := (qpTop + qpThis + 1) >> 1
+				lut := &aTc0B[qp-10+deblockAlphaOfs]
+				par.alpha[2] = lut[0]
+				par.beta[2] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+				for i := 0; i < 4; i++ {
 					par.tc0[16+i] = lut[strength[16+i]]
 				}
-				copy(par.tc0[4:8], par.tc0[8:12])
-				copy(par.tc0[20:24], par.tc0[24:28])
 			}
+			lut := &aTc0B[qpThis-10+deblockAlphaOfs]
+			par.alpha[1] = lut[0]
+			par.alpha[3] = lut[0]
+			par.beta[1] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+			par.beta[3] = lut[4+(deblockBetaOfs-deblockAlphaOfs)*5]
+			for i := 4; i < 16; i++ {
+				par.tc0[i] = lut[strength[i]]
+				par.tc0[16+i] = lut[strength[16+i]]
+			}
+			copy(par.tc0[4:8], par.tc0[8:12])
+			copy(par.tc0[20:24], par.tc0[24:28])
 			for i := 2; i != 0; i-- {
 				// 色度宏块 8x8:起点偏移按行宽 8 计算;guard 原点按平面减半
 				chromaBase := mby*8*enc.dec.Stride[i] + mbx*8
