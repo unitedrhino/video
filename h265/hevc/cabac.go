@@ -186,15 +186,25 @@ func (c *cabac) byteAt(i int) uint32 {
 	return 0
 }
 
-// refill 用 18 位窗口补齐 low 的低 15 位并前进两个字节；流尾部由 byteAt 补零。
+// nextTwo 一次读取 pos/pos+1 两字节的窗口贡献（大端式 9/1 位移），
+// 常用路径只做一次长度检查；越界位置保持原 byteAt 补零语义。
+func (c *cabac) nextTwo() uint32 {
+	i := c.pos
+	if i+1 < len(c.data) {
+		return uint32(c.data[i])<<9 + uint32(c.data[i+1])<<1
+	}
+	return c.byteAt(i)<<9 + c.byteAt(i+1)<<1
+}
+
+// refill 用 18 位窗口补齐 low 的低 15 位并前进两个字节；流尾部由 nextTwo 补零。
 func (c *cabac) refill() {
-	c.low += c.byteAt(c.pos)<<9 + c.byteAt(c.pos+1)<<1 - cabacMask
+	c.low += c.nextTwo() - cabacMask
 	c.pos += 2
 }
 
 func (c *cabac) refillShifted() {
 	i := uint(bits.TrailingZeros32(c.low) - cabacBits)
-	x := c.byteAt(c.pos)<<9 + c.byteAt(c.pos+1)<<1 - cabacMask
+	x := c.nextTwo() - cabacMask
 	c.low += x << i
 	c.pos += 2
 }
