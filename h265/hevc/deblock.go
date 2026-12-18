@@ -236,28 +236,6 @@ func (d *ctuDecoder) deblock() error {
 }
 
 func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
-	// 两组均不位于变换或预测块边界时，边界强度必为零，无需准备滤波数据。
-	qi := d.blkIndex(x, y)
-	q0 := &d.blk[qi]
-	if vertical {
-		if !q0.tuV && !q0.puV {
-			if y+4 >= int(d.s.picHeightInLumaSamples) {
-				return
-			}
-			q1 := &d.blk[qi+d.mvWidth]
-			if !q1.tuV && !q1.puV {
-				return
-			}
-		}
-	} else if !q0.tuH && !q0.puH {
-		if x+4 >= int(d.s.picWidthInLumaSamples) {
-			return
-		}
-		q1 := &d.blk[qi+1]
-		if !q1.tuH && !q1.puH {
-			return
-		}
-	}
 
 	// The two sides share a coding tree block unless the edge sits on one of
 	// its boundaries, and 8.7.2 only asks about tiles and slices when they do.
@@ -321,7 +299,33 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 			continue
 		}
 
-		bs := d.boundaryStrength(px, py, qx, qy, vertical)
+		qi := (qy>>2)*d.mvWidth + qx>>2
+		q := &d.blk[qi]
+		tu, pu := q.tuV, q.puV
+		if !vertical {
+			tu, pu = q.tuH, q.puH
+		}
+		bs := 0
+		if tu || pu {
+			pi := (py>>2)*d.mvWidth + px>>2
+			p := &d.blk[pi]
+			switch {
+			case p.intra || q.intra:
+				bs = 2
+			case tu && (p.cbf || q.cbf):
+				bs = 1
+			default:
+				pOwner, qOwner := d.mvOwner[pi], d.mvOwner[qi]
+				if pOwner == 0 || qOwner == 0 {
+					bs = 1
+				} else if pOwner != qOwner {
+					pm, qm := &d.mvRecords[pOwner-1], &d.mvRecords[qOwner-1]
+					if differentMotion(&pm.info, &qm.info, pm.refPoc, qm.refPoc) {
+						bs = 1
+					}
+				}
+			}
+		}
 		if bs == 0 {
 			continue
 		}
