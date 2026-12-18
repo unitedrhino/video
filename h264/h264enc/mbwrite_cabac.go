@@ -802,55 +802,14 @@ func cabacResidualBlock(cb *cabacEncoder, quant []int16, count, cbfBase, sigBase
 // last=0 终止前缀;last<count-1 时在 i==last 处写 last=1 后终止。
 // 与基线逐位一致,由 TestCABACResidualDiffAgainstReference 随机差分守护。
 func cabacWriteSigLast(cb *cabacEncoder, sigMask uint16, last, count, sigBase, lastBase int) {
-	end := last
-	if end > count-2 {
-		end = count - 2
-	}
-	for i := 0; i < end; i++ {
-		if sigMask&(1<<uint(i)) != 0 {
-			cb.Decision(sigBase+i, true)
-			cb.Decision(lastBase+i, false)
-		} else {
-			cb.Decision(sigBase+i, false)
-		}
-	}
-	sig := sigMask&(1<<uint(end)) != 0
-	cb.Decision(sigBase+end, sig)
-	if last < count-1 {
-		cb.Decision(lastBase+end, true)
-	} else if sig {
-		// last 推断为 count-1 时,end 处的 last=0 终止前缀仍须写出。
-		cb.Decision(lastBase+end, false)
-	}
+	cb.writeSigLastBatched(sigMask, last, count, sigBase, lastBase)
 }
 
 // cabacWriteLevels 按解码端逆序写出非零系数的 level bins 与符号旁路位。
 // coeffs 为扫描序非零系数;level 上下文节点沿 absLevel 系列表转移,
 // |level|≥15 的溢出部分经 UEBypass 写出。
 func cabacWriteLevels(cb *cabacEncoder, coeffs []int16, levelBase int) {
-	node := 0
-	for i := len(coeffs) - 1; i >= 0; i-- {
-		coeff := int(coeffs[i])
-		value := absInt(coeff)
-		ctx := levelBase + absLevel1Tab[node]
-		if value > 1 {
-			cb.Decision(ctx, true)
-			ctx = levelBase + absLevelGT1Tab[node]
-			for j := min(value, 15) - 2; j > 0; j-- {
-				cb.Decision(ctx, true)
-			}
-			if value < 15 {
-				cb.Decision(ctx, false)
-			} else {
-				cb.UEBypass(0, value-15)
-			}
-			node = transitionGT1Tab[node]
-		} else {
-			cb.Decision(ctx, false)
-			node = transitionOneTab[node]
-		}
-		cb.Bypass(coeff < 0)
-	}
+	cb.writeLevelsBatched(coeffs, levelBase)
 }
 
 // absLevel1Tab 是 level 上下文增量表:abs_level_g1 前四系数后归零。
