@@ -31,6 +31,10 @@ var (
 
 	// renormShift 按区间 rng 逐值索引重归一化移位量，替代 bits.Len32 调用。
 	renormShift [512]uint8
+
+	// renormVal 为 renormShift 对应的归一化结果 (i << renormShift[i])，省去
+	// decodeBin 中对 rng 的变长移位。
+	renormVal [512]uint16
 )
 
 func init() {
@@ -108,6 +112,7 @@ func init() {
 	// bits.Len32；解码中 rng' ∈ [2,510]，小值区间移位量不随桶恒定，须逐值。
 	for i := 1; i < 512; i++ {
 		renormShift[i] = uint8(9 - bits.Len32(uint32(i)))
+		renormVal[i] = uint16(uint32(i) << renormShift[i])
 	}
 }
 
@@ -213,8 +218,9 @@ func (c *cabac) decodeBin(ctx int) uint32 {
 	// mask∈{0,~0} 时 mask&7∈{0,7}，一次变长移位即完成状态选择。
 	*sp = uint8(next >> (8 + mask&7) & 0x7f)
 
-	shift := renormShift[c.rng&511]
-	c.rng <<= shift
+	idx := c.rng & 511
+	shift := renormShift[idx]
+	c.rng = uint32(renormVal[idx])
 	c.low <<= shift
 
 	if c.low&cabacMask == 0 {
