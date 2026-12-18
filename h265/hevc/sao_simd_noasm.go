@@ -28,3 +28,8 @@ func saoBandRowSIMD8(dst, src []uint8, n, band int, offset *[4]int32, shift int,
 func saoEdgeRowSIMD8(dst, src, na, nb []uint8, n int, offset *[4]int32, maxV int32) {
 	saoEdgeRowScalar8(dst, src[:n], na[:n], nb[:n], offset, maxV)
 }
+
+// saoBandRowSIMD8Plan 标量兜底。
+func saoBandRowSIMD8Plan(dst, src []uint8, n int, plan *saoBandPlan, maxV int32) {
+	saoBandRowScalar8(dst, src[:n], plan.band, &plan.offset, plan.shift, maxV)
+}

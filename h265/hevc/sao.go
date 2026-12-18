@@ -1,8 +1,6 @@
 // 文件说明：HEVC 样本自适应偏移滤波，按只读源平面划分行任务并传播异常。
 package hevc
 
-import "slices"
-
 const (
 	saoOff  = 0
 	saoBand = 1
@@ -158,16 +156,24 @@ func (d *ctuDecoder) applySAO() error {
 		nComp = 3
 	}
 
+	// 禁滤变换块扫描每帧只做一次,避免三个分量各扫描整幅位图。
+	hasNoFilter := false
+	for _, v := range d.noFilter {
+		if v {
+			hasNoFilter = true
+			break
+		}
+	}
 	for cIdx := range nComp {
 		var err error
 		if d.pic.deep() {
 			plane, stride := d.pic.plane16(cIdx)
 			d.saoSrc16 = grow(d.saoSrc16, len(plane))
-			err = saoPlane(d, plane, stride, cIdx, d.saoSrc16)
+			err = saoPlane(d, plane, stride, cIdx, d.saoSrc16, hasNoFilter)
 		} else {
 			plane, stride := d.pic.plane8(cIdx)
 			d.saoSrc8 = grow(d.saoSrc8, len(plane))
-			err = saoPlane(d, plane, stride, cIdx, d.saoSrc8)
+			err = saoPlane(d, plane, stride, cIdx, d.saoSrc8, hasNoFilter)
 		}
 		if err != nil {
 			return err
@@ -177,7 +183,7 @@ func (d *ctuDecoder) applySAO() error {
 }
 
 // saoPlane 在分量 cIdx 的平面上执行偏移滤波；stride 为样本行距，src 是只读邻域副本，返回行任务错误。
-func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P) error {
+func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P, hasNoFilter bool) error {
 	sw, sh := 1, 1
 	if cIdx > 0 {
 		sw, sh = d.s.subWidthC, d.s.subHeightC
@@ -216,9 +222,6 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P) erro
 	to := min(min((hi+1)*ctbH+1, h)*stride, len(plane))
 
 	copy(src[from:to], plane[from:to])
-
-	// 无禁滤变换块时，每个编码树块的内部可整行连续处理，避免逐变换块扫描。
-	hasNoFilter := slices.Contains(d.noFilter, true)
 
 	// Every block reads the copy and writes only its own samples, so the
 	// blocks spread over the workers once the copy is in place.
@@ -264,9 +267,17 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P) erro
 
 			band := p.typeIdx == saoBand
 
-			xhi := min(x0+ctbW, w)
+			var bandPlan saoBandPlan
+			useBandPlan := false
+			if band && saoUseSIMD8(shift) && maxV == 255 {
+				bandPlan = makeSaoBandPlan(p.band, &p.offset, shift)
+				useBandPlan = true
+			}
 
-			for y := y0; y < min(y0+ctbH, h); y++ {
+			xhi := min(x0+ctbW, w)
+			yEnd := min(y0+ctbH, h)
+
+			for y := y0; y < yEnd; y++ {
 				xlo := x0
 
 				if !band {
@@ -283,7 +294,30 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P) erro
 				ilo, ihi := xlo, xhi
 
 				if !band {
-					if a[1] != 0 && (y == y0 || y == min(y0+ctbH, h)-1) {
+					if a[1] != 0 && (y == y0 || y == yEnd-1) {
+						// 边界行:中间段可用性在整个 CTB 行内恒定,先判定一次;
+						// 可用且无禁滤块时中间段走行内核,仅 CTB 首尾列交给 saoSample。
+						if !hasNoFilter {
+							horiz := a[0] != 0 || b[0] != 0
+							lo, hi := xlo, xhi
+							if horiz {
+								lo = max(lo, x0+1)
+								hi = min(hi, x0+ctbW-1)
+							}
+							if lo < hi && d.saoNeighbour(lo, y, a, sw, sh) && d.saoNeighbour(lo, y, b, sw, sh) {
+								for x := xlo; x < lo; x++ {
+									saoSample(d, plane, src, stride, x, y, w, h, sw, sh, p, a, b, shift, maxV)
+								}
+								for x := hi; x < xhi; x++ {
+									saoSample(d, plane, src, stride, x, y, w, h, sw, sh, p, a, b, shift, maxV)
+								}
+								base := y*stride + lo
+								saoEdgeRow(plane[base:], src[base:],
+									src[base+a[1]*stride+a[0]:], src[base+b[1]*stride+b[0]:],
+									hi-lo, &p.offset, maxV)
+								continue
+							}
+						}
 						ihi = ilo
 					} else if a[0] != 0 {
 						ilo = min(max(xlo, x0+1), xhi)
@@ -299,35 +333,39 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P) erro
 					saoSample(d, plane, src, stride, x, y, w, h, sw, sh, p, a, b, shift, maxV)
 				}
 
-				// Apply the offset of 8.7.3 to one unfiltered run.
-				apply := func(x, run int) {
-					o := &p.offset
-
-					if band {
-						saoBandRow(plane[y*stride+x:], src[y*stride+x:], run-x, p.band, o,
-							shift, maxV)
-					} else {
-						base := y*stride + x
-						saoEdgeRow(plane[base:], src[base:],
-							src[base+a[1]*stride+a[0]:], src[base+b[1]*stride+b[0]:],
-							run-x, o, maxV)
-					}
-				}
-
 				if !hasNoFilter {
 					if ilo < ihi {
-						o := &p.offset
 						if band {
-							saoBandRow(plane[y*stride+ilo:], src[y*stride+ilo:], ihi-ilo, p.band, o, shift, maxV)
+							if useBandPlan {
+								saoBandRowPlan(plane[y*stride+ilo:], src[y*stride+ilo:], ihi-ilo, &bandPlan, maxV)
+							} else {
+								saoBandRow(plane[y*stride+ilo:], src[y*stride+ilo:], ihi-ilo, p.band, &p.offset, shift, maxV)
+							}
 						} else {
 							base := y*stride + ilo
 							saoEdgeRow(plane[base:], src[base:],
 								src[base+a[1]*stride+a[0]:], src[base+b[1]*stride+b[0]:],
-								ihi-ilo, o, maxV)
+								ihi-ilo, &p.offset, maxV)
 						}
 					}
 
 					continue
+				}
+
+				// 含禁滤块时逐变换块执行;罕见路径,按段调用行内核。
+				apply := func(x, run int) {
+					if band {
+						if useBandPlan {
+							saoBandRowPlan(plane[y*stride+x:], src[y*stride+x:], run-x, &bandPlan, maxV)
+						} else {
+							saoBandRow(plane[y*stride+x:], src[y*stride+x:], run-x, p.band, &p.offset, shift, maxV)
+						}
+					} else {
+						base := y*stride + x
+						saoEdgeRow(plane[base:], src[base:],
+							src[base+a[1]*stride+a[0]:], src[base+b[1]*stride+b[0]:],
+							run-x, &p.offset, maxV)
+					}
 				}
 
 				if tbShift >= 0 && tbYShift >= 0 {
@@ -451,6 +489,25 @@ func saoBandRow[P pixel](dst, src []P, n, band int, offset *[4]int32, shift int,
 
 		if k := (int(v>>shift) - band) & 31; k < 4 {
 			dst[i] = P(clip3(v+offset[k], 0, maxV))
+		}
+	}
+}
+
+// saoBandRowPlan 按预计算计划执行 Band 行偏移;8 位 SIMD 构建复用计划内的
+// 向量常量表,其余情况与 saoBandRow 标量路径逐像素一致。
+func saoBandRowPlan[P pixel](dst, src []P, n int, plan *saoBandPlan, maxV int32) {
+	if n > 0 && saoUseSIMD8(plan.shift) && maxV == 255 {
+		if d8, ok := any(dst).([]uint8); ok {
+			if s8, ok := any(src).([]uint8); ok {
+				saoBandRowSIMD8Plan(d8, s8, n, plan, maxV)
+				return
+			}
+		}
+	}
+	for i, s := range src[:n] {
+		v := int32(s)
+		if k := (int(v>>plan.shift) - plan.band) & 31; k < 4 {
+			dst[i] = P(clip3(v+plan.offset[k], 0, maxV))
 		}
 	}
 }

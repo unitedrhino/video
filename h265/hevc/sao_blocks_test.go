@@ -69,7 +69,7 @@ func checkSAOBlocks[P pixel](t *testing.T, sw, sh, component, depth, log2, patte
 			saoSample(d, want, source, stride, x, y, w, h, sw, sh, p, a, b, depth-5, maxVal)
 		}
 	}
-	if err := saoPlane(d, plane, stride, component, make([]P, len(plane))); err != nil {
+	if err := saoPlane(d, plane, stride, component, make([]P, len(plane)), slices.Contains(d.noFilter, true)); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(plane, want) {

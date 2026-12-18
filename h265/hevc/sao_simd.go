@@ -78,6 +78,36 @@ func saoEdgeRows8[P pixel](dst, src, na, nb []P, maxV int32) ([]uint8, []uint8, 
 	return d, s, a, b, true
 }
 
+// saoBandPlan 保存一个 Band 参数组的预计算表,同一 CTB 的多行复用,
+// 避免每行重复构造偏移表与标量绝对值。
+type saoBandPlan struct {
+	band   int
+	shift  int
+	mul    uint16
+	offset [4]int32
+	mag    [4]uint16
+	neg    [4]bool
+	table  [32]int16
+}
+
+// makeSaoBandPlan 由 Band 参数构造预计算计划;offset 长度固定 4。
+func makeSaoBandPlan(band int, offset *[4]int32, shift int) saoBandPlan {
+	p := saoBandPlan{band: band, shift: shift, offset: *offset}
+	p.mul = uint16(1) << uint(16-shift)
+	for j := range 4 {
+		p.neg[j] = offset[j] < 0
+		v := uint16(offset[j])
+		if p.neg[j] {
+			v = uint16(-offset[j])
+			p.table[j] = -int16(v)
+		} else {
+			p.table[j] = int16(v)
+		}
+		p.mag[j] = v
+	}
+	return p
+}
+
 // saoBandRowSIMD8 处理一行 Band 偏移:n 为样本数(src/dst 为行尾切片,
 // 长度可能大于 n),band 为 bandPosition,offset 为 4 个 band 偏移,
 // shift 为位深-5(1..15),maxV 恒为 255(越界由调用方回标量)。
@@ -89,47 +119,40 @@ func saoBandRowSIMD8(dst, src []uint8, n, band int, offset *[4]int32, shift int,
 		saoBandRowScalar8(dst, src[:n], band, offset, shift, maxV)
 		return
 	}
+	plan := makeSaoBandPlan(band, offset, shift)
+	saoBandRowSIMD8Plan(dst, src, n, &plan, maxV)
+}
+
+// saoBandRowSIMD8Plan 使用预计算计划处理一行 Band 偏移。
+func saoBandRowSIMD8Plan(dst, src []uint8, n int, plan *saoBandPlan, maxV int32) {
+	if n == 0 {
+		return
+	}
+	if maxV != 255 || plan.shift < 1 || plan.shift > 15 {
+		saoBandRowScalar8(dst, src[:n], plan.band, &plan.offset, plan.shift, maxV)
+		return
+	}
 	m := min(n, len(dst), len(src))
 	x := 0
-	mul := uint16(1) << uint(16-shift)
-	var mag [4]uint16
-	var neg [4]bool
-	for j := range 4 {
-		neg[j] = offset[j] < 0
-		v := uint16(offset[j])
-		if neg[j] {
-			v = uint16(-offset[j])
-		}
-		mag[j] = v
-	}
-	// 32 像素 AVX-512 主循环：用 32 项带符号偏移表 + VPERMW 一次查表，
+	// 32 像素 AVX-512 主循环：32 项带符号偏移表 + VPERMW 一次查表，
 	// k∈[0,3] 取对应偏移、k≥4 取 0，再饱和加减并夹到 [0,255]。
 	if m >= 32 && archsimd.X86.AVX512() {
-		mv := archsimd.BroadcastUint16x32(mul)
-		bv := archsimd.BroadcastUint16x32(uint16(band))
+		mv := archsimd.BroadcastUint16x32(plan.mul)
+		bv := archsimd.BroadcastUint16x32(uint16(plan.band))
 		b31 := archsimd.BroadcastUint16x32(31)
-		var table [32]int16
-		for j := range 4 {
-			if neg[j] {
-				table[j] = -int16(mag[j])
-			} else {
-				table[j] = int16(mag[j])
-			}
-		}
-		tab := archsimd.LoadInt16x32Array(&table)
-		zero := archsimd.BroadcastInt16x32(0)
+		tab := archsimd.LoadInt16x32Array(&plan.table)
 		c255 := archsimd.BroadcastInt16x32(255)
 		for ; x+32 <= m; x += 32 {
 			vu := archsimd.LoadUint8x32(src[x : x+32]).ExtendToUint16()
 			k := vu.MulHigh(mv).Sub(bv).And(b31)
-			out := vu.AsInt16x32().Add(tab.Permute(k)).Max(zero).Min(c255)
+			out := vu.AsInt16x32().Add(tab.Permute(k)).Max(archsimd.BroadcastInt16x32(0)).Min(c255)
 			out.AsUint16x32().SaturateToUint8().Store(dst[x : x+32])
 		}
 	}
 	// 16 像素 AVX2 主循环（旧 CPU 或不足 32 的尾段）。
 	if x+16 <= m {
-		mv := archsimd.BroadcastUint16x16(mul)
-		bv := archsimd.BroadcastUint16x16(uint16(band))
+		mv := archsimd.BroadcastUint16x16(plan.mul)
+		bv := archsimd.BroadcastUint16x16(uint16(plan.band))
 		b31 := archsimd.BroadcastUint16x16(31)
 		c255 := archsimd.BroadcastUint16x16(255)
 		ks := [4]archsimd.Uint16x16{
@@ -137,8 +160,8 @@ func saoBandRowSIMD8(dst, src []uint8, n, band int, offset *[4]int32, shift int,
 			archsimd.BroadcastUint16x16(2), archsimd.BroadcastUint16x16(3),
 		}
 		offs := [4]archsimd.Uint16x16{
-			archsimd.BroadcastUint16x16(mag[0]), archsimd.BroadcastUint16x16(mag[1]),
-			archsimd.BroadcastUint16x16(mag[2]), archsimd.BroadcastUint16x16(mag[3]),
+			archsimd.BroadcastUint16x16(plan.mag[0]), archsimd.BroadcastUint16x16(plan.mag[1]),
+			archsimd.BroadcastUint16x16(plan.mag[2]), archsimd.BroadcastUint16x16(plan.mag[3]),
 		}
 		for ; x+16 <= m; x += 16 {
 			v := archsimd.LoadUint8x16(src[x : x+16]).ExtendToUint16()
@@ -146,7 +169,7 @@ func saoBandRowSIMD8(dst, src []uint8, n, band int, offset *[4]int32, shift int,
 			out := v
 			for j := range 4 {
 				var sel archsimd.Uint16x16
-				if neg[j] {
+				if plan.neg[j] {
 					sel = v.SubSaturated(offs[j])
 				} else {
 					sel = v.AddSaturated(offs[j])
@@ -160,7 +183,7 @@ func saoBandRowSIMD8(dst, src []uint8, n, band int, offset *[4]int32, shift int,
 	if x < n {
 		end := min(n, len(dst), len(src))
 		if x < end {
-			saoBandRowScalar8(dst[x:end], src[x:end], band, offset, shift, maxV)
+			saoBandRowScalar8(dst[x:end], src[x:end], plan.band, &plan.offset, plan.shift, maxV)
 		}
 	}
 }
