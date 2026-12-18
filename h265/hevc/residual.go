@@ -643,28 +643,29 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 		g1b := g1Remain & 1
 		g1Remain >>= 1
+		lastG1 := k == lastGreater1
 
-		base := int32(1)
+		var base int32
+		readRem := false
 		if numSig < 8 {
-			base += int32(g1b)
-		}
-
-		if k == lastGreater1 && greater2 {
-			base++
-		}
-
-		want := int32(1)
-
-		if numSig < 8 {
-			want = 2
-			if k == lastGreater1 {
-				want = 3
+			base = 1 + int32(g1b)
+			if lastG1 {
+				if greater2 {
+					base++
+					readRem = g1b != 0
+				}
+			} else {
+				readRem = g1b != 0
 			}
+		} else if lastG1 && greater2 {
+			base = 2
+		} else {
+			base = 1
+			readRem = true
 		}
 
 		level := base
-
-		if base == want {
+		if readRem {
 			rem := c.coeffAbsLevelRemaining(rice, rng)
 			level = base + rem
 
