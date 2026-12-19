@@ -1,6 +1,9 @@
 package h264enc
 
-import "unsafe"
+import (
+	"math/bits"
+	"unsafe"
+)
 
 // intra.go 帧内预测与帧内模式决策,对应 minih264e.h PLAIN_C 段 6162-6507 与 9514-9693。
 //
@@ -32,6 +35,17 @@ func intraLd32(b []uint8, off int) uint32 {
 func intraSt32(b []uint8, off int, v uint32) {
 	// 小端平台一次 32 位写，避免四次字节拆写与重复边界检查。
 	*(*uint32)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(b)), off)) = v
+}
+
+// intraLd64 从 b 的 off 处按小端读取 8 字节打包为 uint64,
+// 调用方保证 off..off+7 位于缓冲内。
+func intraLd64(b []uint8, off int) uint64 {
+	return *(*uint64)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(b)), off))
+}
+
+// intraSt64 将 v 按小端写入 b 的 off 处 8 字节。
+func intraSt64(b []uint8, off int, v uint64) {
+	*(*uint64)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(b)), off)) = v
 }
 
 // intraPredictDc 计算 DC 预测值并按字节复制成 uint32(对应 C intra_predict_dc,行 6162-6188)。
@@ -240,24 +254,32 @@ func pixSad4(r0 uint32, r1 uint32, r2 uint32, r3 uint32, x0 uint32, x1 uint32, x
 //
 // mpred 为预测模式(左右上下文较小者),penalty 为偏离 mpred 的 SAD 惩罚;
 // 返回值打包为 bestMode + (bestSad << 4),调用方按 sad&15 / sad>>4 拆分。
+//
+// 性能说明:邻像素读取在入口一次性打包为局部变量(u0..u7/l1..l5),
+// SAD 统一走 intra4x4SadAsm(SSE2 PSADBW 内核,与 pixSad4 逐位一致);
+// 右上邻不可用时不再回写 edge 缓冲,改为本地寄存器替换,消除一次
+// 32 位读 + 一次 32 位写与内存往返。
 func intraPredictChoose4x4(blockin []uint8, blockpred []uint8, avail int, edge []uint8, e int, mpred int, penalty int) int {
-	ug := func(i int) uint32 { return uint32(edge[e+i]) } // U 系邻像素(U0..U7)
-	lg := func(i int) uint32 { return uint32(edge[e-i]) } // L 系邻像素;lg(1)=UL,L0..L3 为 lg(2..5)
-
+	// edge 固定邻像素在函数入口一次性打包为 dword(闭包展开消除 9 模式循环
+	// 内的重复加载与移位;u1..u7 对应 edge[e+1..e+7],l1..l5 对应 edge[e-1..e-5])
+	eu0 := uint32(edge[e])
+	u1 := uint32(edge[e+1])
+	u2 := uint32(edge[e+2])
+	u3 := uint32(edge[e+3])
+	u4 := uint32(edge[e+4])
+	u5 := uint32(edge[e+5])
+	u6 := uint32(edge[e+6])
+	u7 := uint32(edge[e+7])
+	l1 := uint32(edge[e-1])
+	l2 := uint32(edge[e-2])
+	l3 := uint32(edge[e-3])
+	l4 := uint32(edge[e-4])
+	l5 := uint32(edge[e-5])
 	bestM := 2 // 默认 DC
-
-	r0 := intraLd32(blockin, 0)
-	r1 := intraLd32(blockin, 16)
-	r2 := intraLd32(blockin, 32)
-	r3 := intraLd32(blockin, 48)
 
 	var x0, x1, x2, x3 uint32
 	bestSad := 0
-	// 对应 C 的 TEST(mode) 宏:仅当更优时才写入 blockpred 并更新 best。
-	// C 为宏展开;为消除闭包间接调用(热路径 profile 热点)在 8 个调用点
-	// 直列展开 tryTest 模式,数值与闭包版完全一致。
-	// tryTest: sad := pixSad4(r0..r3, x0..x3);mode != mpred 时加 penalty;
-	// sad < bestSad 则写 blockpred 并更新 bestSad/bestM。
+	// SAD 经 intra4x4SadAsm(SSE2 PSADBW 内核)计算,数值与 pixSad4 逐位一致。
 
 	// DC:作为初始最优(无条件写入 blockpred,不参与 test 比较)
 	var dcL, dcT []uint8
@@ -269,7 +291,7 @@ func intraPredictChoose4x4(blockin []uint8, blockpred []uint8, avail int, edge [
 	}
 	x0 = intraPredictDc(dcL, dcT, 2)
 	x1, x2, x3 = x0, x0, x0
-	bestSad = pixSad4(r0, r1, r2, r3, x0, x1, x2, x3)
+	bestSad = intra4x4SadAsm(blockin, x0, x1, x2, x3)
 	if 2 != mpred {
 		bestSad += penalty
 	}
@@ -279,16 +301,17 @@ func intraPredictChoose4x4(blockin []uint8, blockpred []uint8, avail int, edge [
 	intraSt32(blockpred, 48, x3)
 
 	if avail&availT != 0 {
-		// 右上邻不可用时用 U3 填充 edge 的右上 4 字节,测完恢复(C 6392-6398)
-		save := intraLd32(edge, e+4)
+		// 右上邻不可用时在本地用 U3 顶替 U4..U7(C 原实现借 edge 缓冲
+		// 暂存/恢复,此处改为寄存器替换,不再触碰共享 edge 内存)
 		if avail&availTR == 0 {
-			intraSt32(edge, e+4, ug(3)*0x01010101)
+			u4, u5, u6, u7 = u3, u3, u3, u3
 		}
 
-		x0 = intraLd32(edge, e) // U0..U3 原样作为模式 0(垂直)
+		// 模式 0(垂直):U0..U3 原样 4 字节作为每行预测(非单字节广播)
+		x0 = intraLd32(edge, e)
 		x1, x2, x3 = x0, x0, x0
 		{
-			sad := pixSad4(r0, r1, r2, r3, x0, x1, x2, x3)
+			sad := intra4x4SadAsm(blockin, x0, x1, x2, x3)
 			if 0 != mpred {
 				sad += penalty
 			}
@@ -302,19 +325,19 @@ func intraPredictChoose4x4(blockin []uint8, blockpred []uint8, avail int, edge [
 			}
 		}
 		// 模式 3(右下对角):上邻 + 右上邻 1/4 插值
-		x := ((ug(6)+3*ug(7)+2)>>2)<<24 |
-			((ug(5)+2*ug(6)+ug(7)+2)>>2)<<16 |
-			((ug(4)+2*ug(5)+ug(6)+2)>>2)<<8 |
-			((ug(3) + 2*ug(4) + ug(5) + 2) >> 2)
+		x := ((u6+3*u7+2)>>2)<<24 |
+			((u5+2*u6+u7+2)>>2)<<16 |
+			((u4+2*u5+u6+2)>>2)<<8 |
+			((u3 + 2*u4 + u5 + 2) >> 2)
 		x3 = x
-		x = x<<8 | ((ug(2) + 2*ug(3) + ug(4) + 2) >> 2)
+		x = x<<8 | ((u2 + 2*u3 + u4 + 2) >> 2)
 		x2 = x
-		x = x<<8 | ((ug(1) + 2*ug(2) + ug(3) + 2) >> 2)
+		x = x<<8 | ((u1 + 2*u2 + u3 + 2) >> 2)
 		x1 = x
-		x = x<<8 | ((ug(0) + 2*ug(1) + ug(2) + 2) >> 2)
+		x = x<<8 | ((eu0 + 2*u1 + u2 + 2) >> 2)
 		x0 = x
 		{
-			sad := pixSad4(r0, r1, r2, r3, x0, x1, x2, x3)
+			sad := intra4x4SadAsm(blockin, x0, x1, x2, x3)
 			if 3 != mpred {
 				sad += penalty
 			}
@@ -330,15 +353,15 @@ func intraPredictChoose4x4(blockin []uint8, blockpred []uint8, avail int, edge [
 		// 模式 7(右上对角):上邻 1/2 插值
 		x3 = x1
 		x1 = x0
-		x = ((ug(4)+ug(5)+1)>>1)<<24 |
-			((ug(3)+ug(4)+1)>>1)<<16 |
-			((ug(2)+ug(3)+1)>>1)<<8 |
-			((ug(1) + ug(2) + 1) >> 1)
+		x = ((u4+u5+1)>>1)<<24 |
+			((u3+u4+1)>>1)<<16 |
+			((u2+u3+1)>>1)<<8 |
+			((u1 + u2 + 1) >> 1)
 		x2 = x
-		x = x<<8 | ((ug(0) + ug(1) + 1) >> 1)
+		x = x<<8 | ((eu0 + u1 + 1) >> 1)
 		x0 = x
 		{
-			sad := pixSad4(r0, r1, r2, r3, x0, x1, x2, x3)
+			sad := intra4x4SadAsm(blockin, x0, x1, x2, x3)
 			if 7 != mpred {
 				sad += penalty
 			}
@@ -351,16 +374,15 @@ func intraPredictChoose4x4(blockin []uint8, blockpred []uint8, avail int, edge [
 				bestM = 7
 			}
 		}
-		intraSt32(edge, e+4, save)
 	}
 
 	if avail&availL != 0 {
-		x0 = 0x01010101 * lg(2) // 模式 1(水平):左邻原样
-		x1 = 0x01010101 * lg(3)
-		x2 = 0x01010101 * lg(4)
-		x3 = 0x01010101 * lg(5)
+		x0 = 0x01010101 * l2 // 模式 1(水平):左邻原样
+		x1 = 0x01010101 * l3
+		x2 = 0x01010101 * l4
+		x3 = 0x01010101 * l5
 		{
-			sad := pixSad4(r0, r1, r2, r3, x0, x1, x2, x3)
+			sad := intra4x4SadAsm(blockin, x0, x1, x2, x3)
 			if 1 != mpred {
 				sad += penalty
 			}
@@ -376,19 +398,19 @@ func intraPredictChoose4x4(blockin []uint8, blockpred []uint8, avail int, edge [
 		// 模式 8(左下对角):左邻 1/2、1/4 插值
 		x := x3
 		x = x << 16
-		x |= ((lg(4) + 3*lg(5) + 2) >> 2) << 8
-		x |= (lg(4) + lg(5) + 1) >> 1
+		x |= ((l4 + 3*l5 + 2) >> 2) << 8
+		x |= (l4 + l5 + 1) >> 1
 		x2 = x
 		x = x << 16
-		x |= ((lg(3) + 2*lg(4) + lg(5) + 2) >> 2) << 8
-		x |= (lg(3) + lg(4) + 1) >> 1
+		x |= ((l3 + 2*l4 + l5 + 2) >> 2) << 8
+		x |= (l3 + l4 + 1) >> 1
 		x1 = x
 		x = x << 16
-		x |= ((lg(2) + 2*lg(3) + lg(4) + 2) >> 2) << 8
-		x |= (lg(2) + lg(3) + 1) >> 1
+		x |= ((l2 + 2*l3 + l4 + 2) >> 2) << 8
+		x |= (l2 + l3 + 1) >> 1
 		x0 = x
 		{
-			sad := pixSad4(r0, r1, r2, r3, x0, x1, x2, x3)
+			sad := intra4x4SadAsm(blockin, x0, x1, x2, x3)
 			if 8 != mpred {
 				sad += penalty
 			}
@@ -405,21 +427,21 @@ func intraPredictChoose4x4(blockin []uint8, blockpred []uint8, avail int, edge [
 
 	if avail&(availT|availL|availTL) == availT|availL|availTL {
 		// 模式 4(左上对角)、6(右下对角)、5(右上对角):需左上角像素参与
-		x := ((ug(3)+2*ug(2)+ug(1)+2)>>2)<<24 |
-			((ug(2)+2*ug(1)+ug(0)+2)>>2)<<16 |
-			((ug(1)+2*ug(0)+lg(1)+2)>>2)<<8 |
-			((ug(0) + 2*lg(1) + lg(2) + 2) >> 2)
+		x := ((u3+2*u2+u1+2)>>2)<<24 |
+			((u2+2*u1+eu0+2)>>2)<<16 |
+			((u1+2*eu0+l1+2)>>2)<<8 |
+			((eu0 + 2*l1 + l2 + 2) >> 2)
 		line0 := x
 		x0 = x
-		x = x<<8 | ((lg(1) + 2*lg(2) + lg(3) + 2) >> 2)
+		x = x<<8 | ((l1 + 2*l2 + l3 + 2) >> 2)
 		x1 = x
-		x = x<<8 | ((lg(2) + 2*lg(3) + lg(4) + 2) >> 2)
+		x = x<<8 | ((l2 + 2*l3 + l4 + 2) >> 2)
 		x2 = x
-		x = x<<8 | ((lg(3) + 2*lg(4) + lg(5) + 2) >> 2)
+		x = x<<8 | ((l3 + 2*l4 + l5 + 2) >> 2)
 		x3 = x
 		line3 := x
 		{
-			sad := pixSad4(r0, r1, r2, r3, x0, x1, x2, x3)
+			sad := intra4x4SadAsm(blockin, x0, x1, x2, x3)
 			if 4 != mpred {
 				sad += penalty
 			}
@@ -433,25 +455,25 @@ func intraPredictChoose4x4(blockin []uint8, blockpred []uint8, avail int, edge [
 			}
 		}
 		x = x0 << 8
-		x |= (lg(1) + lg(2) + 1) >> 1
+		x |= (l1 + l2 + 1) >> 1
 		x0 = x
 		x = x << 8
 		x |= (line3 >> 16) & 0xff
 		x = x << 8
-		x |= (lg(2) + lg(3) + 1) >> 1
+		x |= (l2 + l3 + 1) >> 1
 		x1 = x
 		x = x << 8
 		x |= (line3 >> 8) & 0xff
 		x = x << 8
-		x |= (lg(3) + lg(4) + 1) >> 1
+		x |= (l3 + l4 + 1) >> 1
 		x2 = x
 		x = x << 8
 		x |= line3 & 0xff
 		x = x << 8
-		x |= (lg(4) + lg(5) + 1) >> 1
+		x |= (l4 + l5 + 1) >> 1
 		x3 = x
 		{
-			sad := pixSad4(r0, r1, r2, r3, x0, x1, x2, x3)
+			sad := intra4x4SadAsm(blockin, x0, x1, x2, x3)
 			if 6 != mpred {
 				sad += penalty
 			}
@@ -466,15 +488,15 @@ func intraPredictChoose4x4(blockin []uint8, blockpred []uint8, avail int, edge [
 		}
 		x1 = line0
 		x3 = x1<<8 | (line3>>8)&0xFF
-		x = ((ug(2)+ug(3)+1)>>1)<<24 |
-			((ug(1)+ug(2)+1)>>1)<<16 |
-			((ug(0)+ug(1)+1)>>1)<<8 |
-			((lg(1) + ug(0) + 1) >> 1)
+		x = ((u2+u3+1)>>1)<<24 |
+			((u1+u2+1)>>1)<<16 |
+			((eu0+u1+1)>>1)<<8 |
+			((l1 + eu0 + 1) >> 1)
 		x0 = x
 		x = x<<8 | (line3>>16)&0xFF
 		x2 = x
 		{
-			sad := pixSad4(r0, r1, r2, r3, x0, x1, x2, x3)
+			sad := intra4x4SadAsm(blockin, x0, x1, x2, x3)
 			if 5 != mpred {
 				sad += penalty
 			}
@@ -515,16 +537,27 @@ func intraChoose4x4(enc *encoderT) {
 	var edgeStore [48]uint8
 	const e0 = 3 + 16 + 1
 	topOff := 48 + enc.mb.x*32
+	tl := unsafe.SliceData(enc.topLine[:])
+	es := unsafe.SliceData(edgeStore[:])
+	// 左邻 16 像素逆序复制:topLine 前 16 字节按 8 字节读、字节反转后
+	// 两次 64 位写(edgeStore[e0-17..e0-10] = 逆序 topLine[8..15],
+	// edgeStore[e0-9..e0-2] = 逆序 topLine[0..7]);topLine[0] 是当前块
+	// 尚未写入的历史像素(C 按块左边缘 16 字节逐字节复制),这里同样只
+	// 复制 [0..15] 16 字节,不读 [16] 及以后(该处可能未初始化)
+	tl64 := (*[2]uint64)(unsafe.Pointer(tl))
+	es64 := (*[2]uint64)(unsafe.Add(unsafe.Pointer(es), e0-17))
+	es64[0] = bits.ReverseBytes64(tl64[1])
+	es64[1] = bits.ReverseBytes64(tl64[0])
 	edgeStore[e0-1] = enc.topLine[32] // 左上角像素
-	for i := 0; i < 16; i++ {
-		edgeStore[e0-2-i] = enc.topLine[i]
-	}
-	for i := 0; i < 4; i++ {
-		intraSt32(edgeStore[:], e0+4*i, intraLd32(enc.topLine, topOff+4*i))
-	}
-	// TR 段:最后列无右邻 MB,C 为分配尾外 UB 读(值被可用位门控不参与决策),此处写 0
+	// 上邻 16 像素:topLine[topOff..topOff+15] 两次 64 位合并写
+	tp := (*[2]uint64)(unsafe.Add(unsafe.Pointer(tl), uintptr(topOff)))
+	ep := (*[2]uint64)(unsafe.Add(unsafe.Pointer(es), e0))
+	ep[0] = tp[0]
+	ep[1] = tp[1]
+	// 右上 4 像素:最后列无右邻 MB 时 C 为分配尾外 UB 读(值被可用位门控
+	// 不参与决策),此处写 0;否则取 topLine[topOff+32] 处 4 字节
 	if enc.mb.x+1 < enc.frame.nmbx {
-		intraSt32(edgeStore[:], e0+16, intraLd32(enc.topLine, topOff+32)) // 右上 4 像素:C top32[8]=topOff+32 字节处
+		intraSt32(edgeStore[:], e0+16, intraLd32(enc.topLine, topOff+32))
 	} else {
 		intraSt32(edgeStore[:], e0+16, 0)
 	}
@@ -594,7 +627,9 @@ func intraChoose4x4(enc *encoderT) {
 
 		cost += sad
 
-		// 用重建后的块右/下边缘更新 edge,供后续块使用(C 9617-9620)
+		// 用重建后的块右/下边缘更新 edge,供后续块使用(C 9617-9620);
+		// 三列像素源跨距 16 不连续、[eb+3] 由上一行块的行 3 dword 写维护,
+		// 不能合并为连续 64 位写,保持与 C 相同的 4 次拆散写
 		edgeStore[eb+2] = dec[bi+3]
 		edgeStore[eb+1] = dec[bi+3+16]
 		edgeStore[eb+0] = dec[bi+3+16*2]
@@ -691,8 +726,9 @@ func intraChoose16x16(enc *encoderT, left []uint8, top []uint8, avail int) {
 
 	intraPredict16x16(enc.ptest, left, top, mode)
 
-	var sad4 [4]int
-	sad := sadMbUnlaign8x8(enc.scratch.mbPixInp[:], 16, enc.ptest, &sad4) + // SAD
+	// 整块 SAD 一次调用(16x16,宽 16 直达 sadBlockAsm 快速路径),
+	// 替代原 4 次 8x8 子块 SAD 的重复封装与汇编分派
+	sad := sad16Fixed(enc.scratch.mbPixInp[:], 16, enc.ptest, 16, 16) +
 		(bitsizeUe(mode+1) * int(lambdaQ4[enc.rc.qp]) >> 4) + // MUL_LAMBDA(side-info penalty)
 		int(lambdaI16Q4[enc.rc.qp]) // 块类型惩罚
 
