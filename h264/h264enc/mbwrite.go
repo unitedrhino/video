@@ -656,15 +656,31 @@ func mbWrite(enc *encoderT, skipRefOff int, chromaRef [2]int) {
 	*(*uint8)(unsafe.Add(dst, 32)) = *(*uint8)(unsafe.Add(dst, 48+topCol+15))
 	*(*uint8)(unsafe.Add(dst, 33)) = *(*uint8)(unsafe.Add(dst, 48+topCol+16+7))
 	*(*uint8)(unsafe.Add(dst, 34)) = *(*uint8)(unsafe.Add(dst, 48+topCol+24+7))
-	for i := uintptr(0); i < 16; i++ {
-		*(*uint8)(unsafe.Add(dst, i)) = *(*uint8)(unsafe.Add(srcY, offY+i*stride0+15))
-		*(*uint8)(unsafe.Add(dst, 48+topCol+i)) = *(*uint8)(unsafe.Add(srcY, offY+15*stride0+i))
-	}
-	// 色度 U/V:各 8 字节列/行;左邻段偏移 16(U)/24(V),顶行段偏移 64(U)/72(V)
+	// 顶行段是连续字节，直接整段拷贝；左列段按行跨 stride 取单字节后
+	// 合并为机器字写回，避免逐字节循环的写放大开销。
+	var leftY0, leftY1 uint64
+	colY := unsafe.Add(srcY, offY+15)
 	for i := uintptr(0); i < 8; i++ {
-		*(*uint8)(unsafe.Add(dst, 16+i)) = *(*uint8)(unsafe.Add(srcU, offU+i*strideU+7))
-		*(*uint8)(unsafe.Add(dst, 48+topCol+16+i)) = *(*uint8)(unsafe.Add(srcU, offU+7*strideU+i))
-		*(*uint8)(unsafe.Add(dst, 24+i)) = *(*uint8)(unsafe.Add(srcV, offV+i*strideV+7))
-		*(*uint8)(unsafe.Add(dst, 48+topCol+24+i)) = *(*uint8)(unsafe.Add(srcV, offV+7*strideV+i))
+		leftY0 |= uint64(*(*uint8)(unsafe.Add(colY, i*stride0))) << (i * 8)
+		leftY1 |= uint64(*(*uint8)(unsafe.Add(colY, (i+8)*stride0))) << (i * 8)
 	}
+	*(*uint64)(dst) = leftY0
+	*(*uint64)(unsafe.Add(dst, 8)) = leftY1
+	copy(unsafe.Slice((*uint8)(unsafe.Add(dst, 48+topCol)), 16),
+		unsafe.Slice((*uint8)(unsafe.Add(srcY, offY+15*stride0)), 16))
+	// 色度 U/V:左邻段偏移 16(U)/24(V),顶行段偏移 64(U)/72(V)。
+	// 顶行各 8 字节连续；左列 8 行合并为一个机器字写回。
+	var leftU, leftV uint64
+	colU := unsafe.Add(srcU, offU+7)
+	colV := unsafe.Add(srcV, offV+7)
+	for i := uintptr(0); i < 8; i++ {
+		leftU |= uint64(*(*uint8)(unsafe.Add(colU, i*strideU))) << (i * 8)
+		leftV |= uint64(*(*uint8)(unsafe.Add(colV, i*strideV))) << (i * 8)
+	}
+	*(*uint64)(unsafe.Add(dst, 16)) = leftU
+	*(*uint64)(unsafe.Add(dst, 24)) = leftV
+	copy(unsafe.Slice((*uint8)(unsafe.Add(dst, 48+topCol+16)), 8),
+		unsafe.Slice((*uint8)(unsafe.Add(srcU, offU+7*strideU)), 8))
+	copy(unsafe.Slice((*uint8)(unsafe.Add(dst, 48+topCol+24)), 8),
+		unsafe.Slice((*uint8)(unsafe.Add(srcV, offV+7*strideV)), 8))
 }
