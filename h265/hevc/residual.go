@@ -524,11 +524,16 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 	low, crng := c.low, c.rng
 	state0 := unsafe.Pointer(&c.state[0])
-	for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
+	var lastCtxUsed int
+	var lastG1 bool
+	for rem := sigBits; rem != 0; {
 		if numGreater1 >= 8 {
 			break
 		}
-		k := 15 - bits.TrailingZeros16(r)
+		// 直接取剩余位图的最高位，替代 Reverse16 每轮两次查表；与
+		// 原扫描序列（扫描序从大到小）完全一致。
+		k := 15 - bits.LeadingZeros16(rem)
+		rem &^= 1 << uint(k)
 
 		sp := (*uint8)(unsafe.Add(state0,
 			uintptr(ctxCoeffAbsLevelGreater1Flag+ctxBase+min(3, greater1Ctx))))
@@ -555,8 +560,9 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 		}
 		numGreater1++
 
-		st.greater1Ctx = greater1Ctx
-		st.lastGreater1 = g1
+		// 循环内只保留最后一轮的上下文状态，循环结束后统一写回。
+		lastCtxUsed = greater1Ctx
+		lastG1 = g1
 
 		if g1 {
 			greater1Ctx = 0
@@ -568,6 +574,8 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 			greater1Ctx++
 		}
 	}
+	st.greater1Ctx = lastCtxUsed
+	st.lastGreater1 = lastG1
 	c.low, c.rng = low, crng
 
 	var greater2 bool
@@ -583,16 +591,16 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 	hidden := p.signDataHidingEnabled && lastSig-firstSig > 3 && !b.transquantBypass
 
-	// 符号同样用位图承载：按扫描逆序推入，最先处理的系数（扫描序最大）
-	// 落在最高位；读取端按 popcount 对齐取位，与旧数组的按 k 索引等价。
+	// 符号位按扫描下标 k 直接存位，后续按 k 读取，省去 popcount 对齐与
+	// 逐系数移位；隐藏符号位保持为 0，由下方 sumAbs 奇偶推回。
 	var signBits uint16
 
 	{
 		low, rngBits := c.low, c.rng<<(cabacBits+1)
-		for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
-			k := 15 - bits.TrailingZeros16(r)
+		for rem := sigBits; rem != 0; {
+			k := 15 - bits.LeadingZeros16(rem)
+			rem &^= 1 << uint(k)
 
-			sign := uint16(0)
 			if !(hidden && k == firstSig) {
 				low <<= 1
 				if low&cabacMask == 0 {
@@ -602,16 +610,12 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 				}
 				if low >= rngBits {
 					low -= rngBits
-					sign = 1
+					signBits |= 1 << uint(k)
 				}
 			}
-
-			signBits = signBits<<1 | sign
 		}
 		c.low = low
 	}
-
-	npos := bits.OnesCount16(sigBits)
 
 	rice := 0
 	if s.persistentRiceAdaptation {
@@ -632,10 +636,10 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 	firstRemaining := true
 	g1Remain := g1Bits
-	signShift := signBits << uint(16-npos)
 
-	for r := bits.Reverse16(sigBits); r != 0; r &= r - 1 {
-		k := 15 - bits.TrailingZeros16(r)
+	for rem := sigBits; rem != 0; {
+		k := 15 - bits.LeadingZeros16(rem)
+		rem &^= 1 << uint(k)
 
 		g1b := g1Remain & 1
 		g1Remain >>= 1
@@ -677,8 +681,7 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 		sumAbs += level
 
-		signMask := -int32((signShift >> 15) & 1)
-		signShift <<= 1
+		signMask := -int32((signBits >> uint(k)) & 1)
 		level = (level ^ signMask) - signMask
 
 		if hidden && k == firstSig && sumAbs&1 != 0 {
