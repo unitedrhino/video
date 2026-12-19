@@ -22,17 +22,34 @@ func weightUniBlock8(dst []uint8, dstStride int, src []int16, srcStride,
 	}
 
 	// 仅 AVX-512 且参数在安全范围时走向量整块路径；其余回退逐像素实现。
-	if !archsimd.X86.AVX512() || log2Wd < 1 || log2Wd > 31 || w <= 0 || h <= 0 {
-		weightUniBlockScalar8(dst, dstStride, src, srcStride, w, h,
+	// 优先尝试 AVX-512 汇编整块内核（常量构造一次、16 路宽段），仅在
+	// 运行时检测到 AVX-512 且参数安全时启用；缺失时回退逐像素实现。
+	if weightUniBlock8Hook != nil && log2Wd >= 1 && log2Wd <= 31 &&
+		w >= 8 && w <= 4096 && h <= 4096 && hasAVX512 {
+		weightUniBlock8Hook(dst, dstStride, src, srcStride, w, h,
+			weight, log2Wd, int(o))
+
+		return
+	}
+
+	// Go SIMD 兜底（非 ICL 机器 AVX512 为假时仍可用 256 位路径）。
+	if !archsimd.X86.AVX512() && log2Wd >= 1 && log2Wd <= 31 && w >= 8 {
+		weightUniBlock8GoSimd(dst, dstStride, src, srcStride, w, h,
 			weight, int(o), log2Wd)
 
 		return
 	}
-	if w < 8 {
-		weightUniBlockScalar8(dst, dstStride, src, srcStride, w, h,
-			weight, int(o), log2Wd)
-		return
-	}
+
+	weightUniBlockScalar8(dst, dstStride, src, srcStride, w, h,
+		weight, int(o), log2Wd)
+}
+
+// weightUniBlock8GoSimd 为既有 Go SIMD 整块实现的内联搬移：向量常量按
+// 块构造一次，16 宽段用 512 位、8 宽尾段用 256 位；数值与标量实现一致。
+func weightUniBlock8GoSimd(dst []uint8, dstStride int, src []int16, srcStride,
+	w, h, weight, offset, log2Wd int,
+) {
+	o := int32(offset)
 
 	// 向量常量按块构造一次；16 宽段用 512 位，8 宽尾段用 256 位。
 	var wv16 archsimd.Int32x16
