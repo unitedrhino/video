@@ -5,6 +5,12 @@ package hevc
 var (
 	hasAVX2   = cpuidAVX2()
 	hasAVX512 = cpuidAVX512ICL()
+
+	// useAVX512 控制运行时是否派发 AVX-512 解码内核。支持 AVX-512 的
+	// Cascade Lake 等服务器 CPU 上，偶发 512 位指令会触发核心持续降频，
+	// 实测整段转码的 AVX2/SSE2 路径反而快约 7%；hasAVX512 保留 CPU
+	// 能力检测供定向单测与基准显式切换，生产默认不派发。
+	useAVX512 = false
 )
 
 func cpuidAVX2() bool
@@ -162,7 +168,7 @@ func dspInit(d *dspContext) {
 	}
 
 	forwardTransform8Asm = func(dst, src []int32, n int) {
-		if hasAVX512 && n >= 16 {
+		if useAVX512 && n >= 16 {
 			forwardTransform8AVX512(&dst[0], &src[0], &forwardTransformMatrix[log2(n)-2][0],
 				n, log2(n)-1, log2(n)+6)
 
@@ -207,7 +213,7 @@ func dspInit(d *dspContext) {
 			mp = &m[0]
 		}
 
-		if hasAVX512 && len(coef) >= 64 {
+		if useAVX512 && len(coef) >= 64 {
 			dequant32AVX512(&coef[0], mp, len(coef), ls, rnd, int32(sh), lo, hi)
 
 			return
@@ -217,7 +223,7 @@ func dspInit(d *dspContext) {
 	}
 
 	mcCopyAsm = func(dst []int16, dstStride int, src []uint8, srcStride, w, h, shift int) {
-		if hasAVX512 && w >= 32 {
+		if useAVX512 && w >= 32 {
 			mcCopy8AVX512(&dst[0], dstStride, &src[0], srcStride, w, h, shift)
 
 			return
@@ -227,7 +233,7 @@ func dspInit(d *dspContext) {
 	}
 
 	predBiAsm = func(dst []uint8, dstStride int, a, b []int16, srcStride, w, h, shift int) {
-		if hasAVX512 && w >= 32 {
+		if useAVX512 && w >= 32 {
 			predBi8AVX512(&dst[0], dstStride, &a[0], &b[0], srcStride, w, h, shift)
 
 			return
@@ -237,7 +243,7 @@ func dspInit(d *dspContext) {
 	}
 
 	predUniAsm = func(dst []uint8, dstStride int, src []int16, srcStride, w, h, shift int) {
-		if hasAVX512 && w >= 32 {
+		if useAVX512 && w >= 32 {
 			predUni8AVX512(&dst[0], dstStride, &src[0], srcStride, w, h, shift)
 
 			return

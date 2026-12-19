@@ -25,7 +25,7 @@ func weightUniBlock8(dst []uint8, dstStride int, src []int16, srcStride,
 	// 优先尝试 AVX-512 汇编整块内核（常量构造一次、16 路宽段），仅在
 	// 运行时检测到 AVX-512 且参数安全时启用；缺失时回退逐像素实现。
 	if weightUniBlock8Hook != nil && log2Wd >= 1 && log2Wd <= 31 &&
-		w >= 8 && w <= 4096 && h <= 4096 && hasAVX512 {
+		w >= 8 && w <= 4096 && h <= 4096 && useAVX512 {
 		weightUniBlock8Hook(dst, dstStride, src, srcStride, w, h,
 			weight, log2Wd, int(o))
 
@@ -33,7 +33,7 @@ func weightUniBlock8(dst []uint8, dstStride int, src []int16, srcStride,
 	}
 
 	// Go SIMD 兜底（非 ICL 机器 AVX512 为假时仍可用 256 位路径）。
-	if !archsimd.X86.AVX512() && log2Wd >= 1 && log2Wd <= 31 && w >= 8 {
+	if !useAVX512 && log2Wd >= 1 && log2Wd <= 31 && w >= 8 {
 		weightUniBlock8GoSimd(dst, dstStride, src, srcStride, w, h,
 			weight, int(o), log2Wd)
 

@@ -10,7 +10,7 @@ import (
 
 func wideKernels() bool { return hasAVX512 }
 
-func setWideKernels(v bool) { hasAVX512 = v }
+func setWideKernels(v bool) { useAVX512 = v }
 
 func TestForwardTransform8AVX512(t *testing.T) {
 	if !hasAVX512 {

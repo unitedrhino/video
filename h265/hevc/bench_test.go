@@ -330,7 +330,7 @@ func wideSpeedup(t *testing.T, rounds, inner int, f func()) (on, off time.Durati
 		}
 	}
 
-	setWideKernels(true)
+	setWideKernels(false)
 
 	return on, off
 }
