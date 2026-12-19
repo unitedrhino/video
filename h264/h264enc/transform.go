@@ -467,25 +467,15 @@ func transform_add(out []uint8, outStride int, pred []uint8, q []quantT, side in
 			} else {
 				TransformResidual4x4(q[qi].dq[:])
 				// 残差叠加：pred 行距 16、out 行距 outStride 固定，
-				// 提出行切片并按分量展开，消除内层 2×4 循环的
-				// 行基址乘法与逐像素索引重算。
-				pj := row*4*16 + col*4
-				oj := row*4*outStride + col*4
-				dq := &q[qi].dq
-				pb := unsafe.Pointer(unsafe.SliceData(pred))
-				ob := unsafe.Pointer(unsafe.SliceData(out))
-				for j := 0; j < 4; j++ {
-					prow := unsafe.Add(pb, pj+j*16)
-					orow := unsafe.Add(ob, oj+j*outStride)
-					v0 := min(max(int(dq[j*4+0])+int(*(*uint8)(unsafe.Add(prow, 0))), 0), 255)
-					v1 := min(max(int(dq[j*4+1])+int(*(*uint8)(unsafe.Add(prow, 1))), 0), 255)
-					v2 := min(max(int(dq[j*4+2])+int(*(*uint8)(unsafe.Add(prow, 2))), 0), 255)
-					v3 := min(max(int(dq[j*4+3])+int(*(*uint8)(unsafe.Add(prow, 3))), 0), 255)
-					*(*uint8)(unsafe.Add(orow, 0)) = uint8(v0)
-					*(*uint8)(unsafe.Add(orow, 1)) = uint8(v1)
-					*(*uint8)(unsafe.Add(orow, 2)) = uint8(v2)
-					*(*uint8)(unsafe.Add(orow, 3)) = uint8(v3)
-				}
+				// 每块调用一次 4x4 内核（amd64 走 SSE2，其余走标量）。
+				transformAdd4x4(
+					(*uint8)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(out)),
+						((row*4)*outStride+col*4)*1)),
+					uintptr(outStride),
+					(*uint8)(unsafe.Add(unsafe.Pointer(unsafe.SliceData(pred)),
+						(row*4)*16+col*4)),
+					&q[qi].dq,
+				)
 			}
 			mask <<= 1
 			qi++
