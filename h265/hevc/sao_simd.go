@@ -106,7 +106,7 @@ func saoBandRowSIMD8Plan(dst, src []uint8, n int, plan *saoBandPlan, maxV int32)
 	x := 0
 	// 32 像素 AVX-512 主循环：32 项带符号偏移表 + VPERMW 一次查表，
 	// k∈[0,3] 取对应偏移、k≥4 取 0，再饱和加减并夹到 [0,255]。
-	if m >= 32 && archsimd.X86.AVX512() {
+	if useAVX512 && m >= 32 && archsimd.X86.AVX512() {
 		mv := archsimd.BroadcastUint16x32(plan.mul)
 		bv := archsimd.BroadcastUint16x32(uint16(plan.band))
 		b31 := archsimd.BroadcastUint16x32(31)
@@ -210,7 +210,7 @@ func saoEdgeRowSIMD8(dst, src, na, nb []uint8, n int, offset *[4]int32, maxV int
 		}
 		mag[j] = v
 	}
-	if m >= 32 && archsimd.X86.AVX512() {
+	if useAVX512 && m >= 32 && archsimd.X86.AVX512() {
 		c255 := archsimd.BroadcastUint16x32(255)
 		offs := [4]archsimd.Uint16x32{
 			archsimd.BroadcastUint16x32(mag[0]), archsimd.BroadcastUint16x32(mag[1]),

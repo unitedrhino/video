@@ -8,6 +8,11 @@ package h264enc
 
 import "simd/archsimd"
 
+// useAVX512 控制运行时是否派发 AVX-512 路径：512 位指令在 Cascade Lake
+// 等服务器 CPU 上会触发持续降频，整段转码用 AVX2/标量反而更快；保留
+// archsimd 分支供测试显式打开。
+var useAVX512 = false
+
 // 系数向量只在运行环境支持这些指令时初始化，避免旧 CPU 在导入包时崩溃。
 var (
 	diagC15   archsimd.Int16x8
@@ -21,7 +26,7 @@ var (
 
 // init 在支持 AVX-512 的 CPU 上准备对角半像素滤波的常量向量。
 func init() {
-	if !archsimd.X86.AVX512() {
+	if !useAVX512 || !archsimd.X86.AVX512() {
 		return
 	}
 	diagC15 = archsimd.LoadInt16x8Array(&[8]int16{1, -5, 1, -5, 1, -5, 1, -5})
@@ -37,7 +42,7 @@ func init() {
 // 输出 8 像素饱和字节到 dst。
 func diagRow8(s0, s1, s2, s3, s4, s5 []int16, dst []uint8) {
 	// 数值路径包含 AVX-512 指令，不满足特性时使用相同数值的标量实现。
-	if !archsimd.X86.AVX512() {
+	if !useAVX512 || !archsimd.X86.AVX512() {
 		diagRow8Scalar(s0, s1, s2, s3, s4, s5, dst)
 		return
 	}
