@@ -652,3 +652,40 @@ func TestLastScanTableMatchesSBScan(t *testing.T) {
 		}
 	}
 }
+
+// TestSigCtxScanFullMatchesSet 差分把关 sigCtxScanFull 预计算行：对全部
+// （平坦、尺寸、通道、扫描序、邻子块标志、子块位置）组合，16 个扫描位的
+// 上下文必须逐位等于 newSigCtxSet().at 的推导结果加 ctxSignificantCoeffFlag。
+func TestSigCtxScanFullMatchesSet(t *testing.T) {
+	for _, flat := range []bool{false, true} {
+		for _, log2Size := range []int{2, 3, 4, 5} {
+			n := 1 << log2Size
+
+			for cIdx := range 3 {
+				for _, scanIdx := range []int{scanDiag, scanHor, scanVer} {
+					for prevCsbf := range 4 {
+						for yS := 0; yS < n/4; yS++ {
+							for xS := 0; xS < n/4; xS++ {
+								set := newSigCtxSet(xS, yS, log2Size, cIdx, scanIdx, prevCsbf, flat)
+								caseIdx := sigResidualCase(flat, log2Size, cIdx, scanIdx)
+								dc := 0
+								if xS|yS == 0 {
+									dc = 1
+								}
+								row := &sigCtxScanFull[caseIdx][dc][scanIdx][prevCsbf]
+
+								for k, pos := range scanOrder[2][scanIdx] {
+									want := uint8(ctxSignificantCoeffFlag + set.at(int(pos.x), int(pos.y)))
+									if got := row[k]; got != want {
+										t.Fatalf("flat=%v log2=%d cIdx=%d scan=%d csbf=%d sb=(%d,%d) k=%d: %d, want %d",
+											flat, log2Size, cIdx, scanIdx, prevCsbf, xS, yS, k, got, want)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}

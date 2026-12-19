@@ -397,35 +397,16 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 			sigBits = uint16(1) << uint(lastScanPos)
 		}
 
-		// 9.3.4.2.5 varies with the coefficient only through its place inside
-		// the sub-block; everything else is fixed for the whole of it.
-		sigSet := newSigCtxSet(xS, yS, b.log2Size, b.cIdx, scanIdx, prevCsbf, flatCtx)
-		// 每子块一次性把 16 个扫描位的上下文偏移折叠成状态指针差，替代
-		// 每 bin 的 ctxScan[k] 边界检查与加法。
-		var ctxScanPtr [numSbCoeff]*uint8
-		switch {
-		case sigSet.flat:
-			p0 := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxSignificantCoeffFlag+sigSet.base))
-			for k := range ctxScanPtr {
-				ctxScanPtr[k] = p0
-			}
-		case sigSet.is4x4:
-			tbl := &sigCtxScan4x4[scanIdx]
-			p0 := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxSignificantCoeffFlag+sigSet.small))
-			for k := range ctxScanPtr {
-				ctxScanPtr[k] = (*uint8)(unsafe.Add(unsafe.Pointer(p0), tbl[k]))
-			}
-		default:
-			tbl := &sigCtxScan[scanIdx][sigSet.prevCsbf]
-			p0 := (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxSignificantCoeffFlag+sigSet.base))
-			for k := range ctxScanPtr {
-				ctxScanPtr[k] = (*uint8)(unsafe.Add(unsafe.Pointer(p0), tbl[k]))
-			}
-			if sigSet.sbDC {
-				// 三种扫描序的 k=0 均为 (0,0)。
-				ctxScanPtr[0] = (*uint8)(unsafe.Add(unsafe.Pointer(&c.state[0]), ctxSignificantCoeffFlag+sigSet.dc))
-			}
+		// sig_coeff_flag 上下文整行预计算（TestSigCtxScanFullMatchesSet
+		// 差分把关）：形状折叠一次选定，16 个上下文已含基址与 DC 覆盖；
+		// xS|yS 合成判断子块 DC，热循环只做一次无边界检查的字节寻址。
+		caseIdx := sigResidualCase(flatCtx, b.log2Size, b.cIdx, scanIdx)
+		dc := 0
+		if xS|yS == 0 {
+			dc = 1
 		}
+		ctxRow := &sigCtxScanFull[caseIdx][dc][scanIdx][prevCsbf]
+		state0 := unsafe.Pointer(&c.state[0])
 
 		low, crng := c.low, c.rng
 		for k := start; k >= 0; k-- {
@@ -437,7 +418,7 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 				continue
 			}
 
-			sp := ctxScanPtr[k]
+			sp := (*uint8)(unsafe.Add(state0, ctxRow[k]))
 			s := *sp
 			next := binNext[crng>>6&3][s]
 			lps := next & 0xff
@@ -807,5 +788,109 @@ var sigCtxScan4x4 = func() [nScanOrders][numSbCoeff]uint8 {
 			t[sc][k] = sigCtxMap4x4[int(p.y)<<2|int(p.x)]
 		}
 	}
+	return t
+}()
+
+// sigResidualCase 残差 sig_coeff_flag 上下文行的形状类别：一个变换块内
+// 行内容只随（平坦上下文、块尺寸、通道、扫描序）变化。
+const (
+	sigCaseFlatLuma = iota
+	sigCaseFlatChroma
+	sigCase4x4Luma
+	sigCase4x4Chroma
+	sigCaseLuma3Diag
+	sigCaseLuma3Off
+	sigCaseLumaBig
+	sigCaseChroma3
+	sigCaseChromaBig
+	nSigCases
+)
+
+// sigResidualCase 把 newSigCtxSet 的形状分支折叠成一个表类别的下标；
+// 分支顺序与 sigCtxSet.at 的 flat → is4x4 → 默认一致。
+func sigResidualCase(flat bool, log2Size, cIdx, scanIdx int) int {
+	switch {
+	case flat:
+		if cIdx == 0 {
+			return sigCaseFlatLuma
+		}
+
+		return sigCaseFlatChroma
+	case log2Size == 2:
+		if cIdx == 0 {
+			return sigCase4x4Luma
+		}
+
+		return sigCase4x4Chroma
+	case cIdx == 0:
+		if log2Size == 3 {
+			if scanIdx == scanDiag {
+				return sigCaseLuma3Diag
+			}
+
+			return sigCaseLuma3Off
+		}
+
+		return sigCaseLumaBig
+	default:
+		if log2Size == 3 {
+			return sigCaseChroma3
+		}
+	}
+
+	return sigCaseChromaBig
+}
+
+// sigCtxScanFull 预计算每个子块 16 个扫描位的 sig_coeff_flag 完整上下文：
+// 已并入 ctxSignificantCoeffFlag 基址、形状基址（base/small）与子块 DC 位
+// （k=0）的 dc 覆盖。第二维按子块是否 DC（xS=yS=0）分两行：非 DC 的默认
+// 形状基址额外 +3（newSigCtxSet 中 xS+yS>0），flat/4x4 形状不受影响，两行
+// 内容一致。解码侧按（形状, 是否 DC, 扫描序, 邻子块标志）一次选中整行，
+// 替代每子块 16 次分支构造；TestSigCtxScanFullMatchesSet 差分把关。
+var sigCtxScanFull = func() [nSigCases][2][nScanOrders][4][numSbCoeff]uint8 {
+	var t [nSigCases][2][nScanOrders][4][numSbCoeff]uint8
+	scans := [nScanOrders][]scanPos{buildDiagScan(4), buildHorScan(4), buildVerScan(4)}
+
+	for sc := range nScanOrders {
+		for csbf := range 4 {
+			for k, p := range scans[sc] {
+				idx := int(p.y)<<2 | int(p.x)
+				off := sigCtxByCsbf[csbf][idx]
+				map4 := sigCtxMap4x4[idx]
+
+				t[sigCaseFlatLuma][0][sc][csbf][k] = ctxSignificantCoeffFlag + 42
+				t[sigCaseFlatLuma][1][sc][csbf][k] = ctxSignificantCoeffFlag + 42
+				t[sigCaseFlatChroma][0][sc][csbf][k] = ctxSignificantCoeffFlag + 43
+				t[sigCaseFlatChroma][1][sc][csbf][k] = ctxSignificantCoeffFlag + 43
+				t[sigCase4x4Luma][0][sc][csbf][k] = ctxSignificantCoeffFlag + map4
+				t[sigCase4x4Luma][1][sc][csbf][k] = ctxSignificantCoeffFlag + map4
+				t[sigCase4x4Chroma][0][sc][csbf][k] = ctxSignificantCoeffFlag + 27 + map4
+				t[sigCase4x4Chroma][1][sc][csbf][k] = ctxSignificantCoeffFlag + 27 + map4
+				// 默认形状下 xS+yS>0 的子块基址额外 +3（newSigCtxSet），
+				// 与 DC 子块（xS=yS=0）分开两行。
+				t[sigCaseLuma3Diag][0][sc][csbf][k] = ctxSignificantCoeffFlag + 12 + off
+				t[sigCaseLuma3Diag][1][sc][csbf][k] = ctxSignificantCoeffFlag + 9 + off
+				t[sigCaseLuma3Off][0][sc][csbf][k] = ctxSignificantCoeffFlag + 18 + off
+				t[sigCaseLuma3Off][1][sc][csbf][k] = ctxSignificantCoeffFlag + 15 + off
+				t[sigCaseLumaBig][0][sc][csbf][k] = ctxSignificantCoeffFlag + 24 + off
+				t[sigCaseLumaBig][1][sc][csbf][k] = ctxSignificantCoeffFlag + 21 + off
+				t[sigCaseChroma3][0][sc][csbf][k] = ctxSignificantCoeffFlag + 36 + off
+				t[sigCaseChroma3][1][sc][csbf][k] = ctxSignificantCoeffFlag + 36 + off
+				t[sigCaseChromaBig][0][sc][csbf][k] = ctxSignificantCoeffFlag + 39 + off
+				t[sigCaseChromaBig][1][sc][csbf][k] = ctxSignificantCoeffFlag + 39 + off
+			}
+		}
+
+		// 默认形状 DC 子块的 k=0 覆盖（三种扫描序的 k=0 均为 (0,0)）：
+		// luma 覆盖为 0，chroma 为 27；其余形状按 at() 顺序不受覆盖影响。
+		for csbf := range 4 {
+			t[sigCaseLuma3Diag][1][sc][csbf][0] = ctxSignificantCoeffFlag
+			t[sigCaseLuma3Off][1][sc][csbf][0] = ctxSignificantCoeffFlag
+			t[sigCaseLumaBig][1][sc][csbf][0] = ctxSignificantCoeffFlag
+			t[sigCaseChroma3][1][sc][csbf][0] = ctxSignificantCoeffFlag + 27
+			t[sigCaseChromaBig][1][sc][csbf][0] = ctxSignificantCoeffFlag + 27
+		}
+	}
+
 	return t
 }()
