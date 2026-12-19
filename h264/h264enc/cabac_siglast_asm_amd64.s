@@ -8,7 +8,7 @@
 // func writeSigLastBatchedAsm(c *cabacEncoder, last, count, sigMask, sigBase, lastBase int)
 // cabacEncoder 偏移: low0 rng8 queue16 outstanding24 buf.ptr32 buf.len40
 // buf.cap48 pos56 state72（由 TestCABACEncoderAsmLayout 固定）。
-TEXT ·writeSigLastBatchedAsm(SB), NOSPLIT, $16-56
+TEXT ·writeSigLastBatchedAsm(SB), NOSPLIT, $16-48
 	MOVQ c+0(FP), R10
 	LEAQ 72(R10), R15         // state base
 	MOVQ 32(R10), R8          // buf.ptr
