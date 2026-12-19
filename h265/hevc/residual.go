@@ -406,41 +406,8 @@ func decodeResidual(c *cabac, s *sps, p *pps, sh *sliceHeader, coef []int32,
 			dc = 1
 		}
 		ctxRow := &sigCtxScanFull[caseIdx][dc][scanIdx][prevCsbf]
-		state0 := unsafe.Pointer(&c.state[0])
 
-		low, crng := c.low, c.rng
-		for k := start; k >= 0; k-- {
-			if k == 0 && inferSbDcSig && sigBits&^1 == 0 {
-				// DC 推断：扫描序 k=0 且已编码位（bits 1..15）全零时，
-				// sig_coeff_flag[0] 不编码、推断为 1。
-				sigBits |= 1
-
-				continue
-			}
-
-			sp := (*uint8)(unsafe.Add(state0, ctxRow[k]))
-			s := *sp
-			next := binNext[crng>>6&3][s]
-			lps := next & 0xff
-			rr := crng - lps
-			mask := uint32(int32(rr<<(cabacBits+1)-low) >> 31)
-			low -= rr << (cabacBits + 1) & mask
-			crng = rr + (lps-rr)&mask
-			*sp = uint8(next >> (8 + mask&7) & 0x7f)
-			shift := renormShift[crng&511]
-			crng <<= shift
-			low <<= shift
-			if low&cabacMask == 0 {
-				c.low = low
-				c.refillShifted()
-				low = c.low
-			}
-			bin := uint32(int32(s)^int32(mask)) & 1
-			if bin != 0 {
-				sigBits |= uint16(1) << uint(k)
-			}
-		}
-		c.low, c.rng = low, crng
+		sigBits = decodeSigCoeffFlags(c, ctxRow, sigBits, start, inferSbDcSig)
 
 		decodeSubBlockLevels(c, s, p, coef, b, sbScan[i], sigBits,
 			i, scanIdx, n, statCoeff, &st)
@@ -555,23 +522,22 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 		}
 		bin := uint32(int32(s)^int32(mask)) & 1
 		g1 := bin != 0
-		if g1 {
-			g1Bits |= uint16(1) << uint(numGreater1)
-		}
+		g1Bits |= uint16(bin) << uint(numGreater1)
 		numGreater1++
 
 		// 循环内只保留最后一轮的上下文状态，循环结束后统一写回。
 		lastCtxUsed = greater1Ctx
 		lastG1 = g1
 
-		if g1 {
-			greater1Ctx = 0
-
-			if lastGreater1 < 0 {
-				lastGreater1 = k
-			}
-		} else if greater1Ctx > 0 {
-			greater1Ctx++
+		nextCtx := greater1Ctx
+		if nextCtx > 0 {
+			nextCtx++
+		}
+		// g1=1 时上下文归零；用位掩码代替不可预测分支。
+		nextCtx &^= -int(bin)
+		greater1Ctx = nextCtx
+		if lastGreater1 < 0 && bin != 0 {
+			lastGreater1 = k
 		}
 	}
 	st.greater1Ctx = lastCtxUsed
@@ -608,17 +574,18 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 					c.refill()
 					low = c.low
 				}
-				if low >= rngBits {
-					low -= rngBits
-					signBits |= 1 << uint(k)
-				}
+				// low/rngBits 均小于 2^27，差值符号位可无分支判定相减。
+				ge := ^uint32(int32(low-rngBits) >> 31)
+				low -= rngBits & ge
+				signBits |= uint16(ge) & (1 << uint(k))
 			}
 		}
 		c.low = low
 	}
 
 	rice := 0
-	if s.persistentRiceAdaptation {
+	persistent := s.persistentRiceAdaptation
+	if persistent {
 		rice = int(statCoeff[riceStatIndex(b)] / 4)
 	}
 
@@ -669,7 +636,7 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 			rem := c.coeffAbsLevelRemaining(rice, rng)
 			level = base + rem
 
-			if s.persistentRiceAdaptation && firstRemaining {
+			if persistent && firstRemaining {
 				updateStatCoeff(statCoeff, riceStatIndex(b), rem)
 				firstRemaining = false
 			}
