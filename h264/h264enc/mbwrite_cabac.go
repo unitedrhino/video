@@ -4,7 +4,10 @@ package h264enc
 // 文件复用 mbWrite 已完成的变换量化、重建和邻块缓存，只替换熵编码写出部分。
 // 首期使用固定邻接上下文压缩实现范围，残差 significant/last/level 上下文按标准编码。
 
-import "unsafe"
+import (
+	"math/bits"
+	"unsafe"
+)
 
 // cabacMBState 保存 CABAC 模式决策所需的左邻/上邻宏块语法状态。
 type cabacMBState struct {
@@ -563,226 +566,50 @@ func cabacStoreMB(enc *encoderT, state cabacMBState) {
 // cabacResidualData 内两次 quant 重读合并为一次读取。
 // count 取 16/15/4,分别对应 Y 4x4 全块、Y AC(排除直流)与 2x2 色度直流;
 // 其余 count 按标准回退到 16 系数扫描(与原 cabacCoeffAt 的 default 一致)。
+// cabacResidualOrders 按 count=4/15/16 给出扫描序到量化布局下标的映射。
+var cabacResidualOrders = func() [3][16]uint8 {
+	var t [3][16]uint8
+	t[0] = [16]uint8{0, 1, 2, 3}
+	for i := range 15 {
+		t[1][i] = uint8(cabacScanLuma15[i])
+	}
+	for i := range 16 {
+		t[2][i] = uint8(cabacScanLuma16[i])
+	}
+	return t
+}()
+
 func cabacResidualBlock(cb *cabacEncoder, quant []int16, count, cbfBase, sigBase, lastBase, levelBase int, nza, nzb uint8) int {
-	var sigMask uint16   // 扫描序显著位掩码:bit i=1 表示第 i 个扫描位非零
-	var coeffs [16]int16 // 扫描序非零系数,供 level 阶段逆序写出
-	coeffCount := 0      // 非零系数个数,即 coded_block_flag 的判定值
-	last := 0            // 最后一个非零系数的扫描位置
+	var sigMask uint16 // 扫描序显著位掩码:bit i=1 表示第 i 个扫描位非零
+	coeffCount := 0    // 非零系数个数,即 coded_block_flag 的判定值
 	q := (*[16]int16)(unsafe.Pointer(unsafe.SliceData(quant)))
+	// 分支无关地单趟扫描:每项写入当前槽位并按非零指示递增写指针,
+	// 同时按扫描下标累积显著位;加 1 的尾槽避免循环内边界检查。
+	var slots [17]int16
+	cp := unsafe.Pointer(&slots[0])
+	order := &cabacResidualOrders[2]
+	n := 16
 	switch count {
 	case 4:
-		if v := q[0]; v != 0 {
-			sigMask |= 1
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 0
-		}
-		if v := q[1]; v != 0 {
-			sigMask |= 2
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 1
-		}
-		if v := q[2]; v != 0 {
-			sigMask |= 4
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 2
-		}
-		if v := q[3]; v != 0 {
-			sigMask |= 8
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 3
-		}
+		order = &cabacResidualOrders[0]
+		n = 4
 	case 15:
-		if v := q[4]; v != 0 {
-			sigMask |= 1
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 0
+		order = &cabacResidualOrders[1]
+		n = 15
+	}
+	for i := 0; i < n; i++ {
+		v := q[order[i]]
+		var nz uint16
+		if v != 0 {
+			nz = 1
 		}
-		if v := q[1]; v != 0 {
-			sigMask |= 2
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 1
-		}
-		if v := q[2]; v != 0 {
-			sigMask |= 4
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 2
-		}
-		if v := q[5]; v != 0 {
-			sigMask |= 8
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 3
-		}
-		if v := q[8]; v != 0 {
-			sigMask |= 16
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 4
-		}
-		if v := q[12]; v != 0 {
-			sigMask |= 32
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 5
-		}
-		if v := q[9]; v != 0 {
-			sigMask |= 64
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 6
-		}
-		if v := q[6]; v != 0 {
-			sigMask |= 128
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 7
-		}
-		if v := q[3]; v != 0 {
-			sigMask |= 256
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 8
-		}
-		if v := q[7]; v != 0 {
-			sigMask |= 512
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 9
-		}
-		if v := q[10]; v != 0 {
-			sigMask |= 1024
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 10
-		}
-		if v := q[13]; v != 0 {
-			sigMask |= 2048
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 11
-		}
-		if v := q[14]; v != 0 {
-			sigMask |= 4096
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 12
-		}
-		if v := q[11]; v != 0 {
-			sigMask |= 8192
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 13
-		}
-		if v := q[15]; v != 0 {
-			sigMask |= 16384
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 14
-		}
-	default:
-		if v := q[0]; v != 0 {
-			sigMask |= 1
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 0
-		}
-		if v := q[4]; v != 0 {
-			sigMask |= 2
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 1
-		}
-		if v := q[1]; v != 0 {
-			sigMask |= 4
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 2
-		}
-		if v := q[2]; v != 0 {
-			sigMask |= 8
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 3
-		}
-		if v := q[5]; v != 0 {
-			sigMask |= 16
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 4
-		}
-		if v := q[8]; v != 0 {
-			sigMask |= 32
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 5
-		}
-		if v := q[12]; v != 0 {
-			sigMask |= 64
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 6
-		}
-		if v := q[9]; v != 0 {
-			sigMask |= 128
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 7
-		}
-		if v := q[6]; v != 0 {
-			sigMask |= 256
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 8
-		}
-		if v := q[3]; v != 0 {
-			sigMask |= 512
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 9
-		}
-		if v := q[7]; v != 0 {
-			sigMask |= 1024
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 10
-		}
-		if v := q[10]; v != 0 {
-			sigMask |= 2048
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 11
-		}
-		if v := q[13]; v != 0 {
-			sigMask |= 4096
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 12
-		}
-		if v := q[14]; v != 0 {
-			sigMask |= 8192
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 13
-		}
-		if v := q[11]; v != 0 {
-			sigMask |= 16384
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 14
-		}
-		if v := q[15]; v != 0 {
-			sigMask |= 32768
-			coeffs[coeffCount] = v
-			coeffCount++
-			last = 15
-		}
+		sigMask |= nz << uint(i)
+		*(*int16)(unsafe.Add(cp, uintptr(coeffCount)*2)) = v
+		coeffCount += int(nz)
+	}
+	last := 0
+	if sigMask != 0 {
+		last = 15 - bits.LeadingZeros16(sigMask)
 	}
 	ctx := cbfBase + 2*boolInt(nzb != 0) + boolInt(nza != 0)
 	cb.Decision(ctx, coeffCount != 0)
@@ -790,7 +617,7 @@ func cabacResidualBlock(cb *cabacEncoder, quant []int16, count, cbfBase, sigBase
 		return 0
 	}
 	cabacWriteSigLast(cb, sigMask, last, count, sigBase, lastBase)
-	cabacWriteLevels(cb, coeffs[:coeffCount], levelBase)
+	cabacWriteLevels(cb, slots[:coeffCount], levelBase)
 	return coeffCount
 }
 
