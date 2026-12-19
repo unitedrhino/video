@@ -1,8 +1,8 @@
 //go:build amd64 && !noasm
 
-// 实现要点：状态索引用 LEA 合并平移，状态更新直接写字节；MPS/LPS 选择
-// 改为掩码算术（无分支，避免约四成不匹配导致的预测失败）；rng≥256 时
-// 跳过重归一化查表与输出检查（进入每个 bin 前 queue<0）。
+// 实现要点：状态索引用 LEA 合并平移，状态转移直接写行移位低位字节；
+// MPS/LPS 选择用 TEST+LEA+CMOV 无分支完成（约四成 bin 与 MPS 不同，消除
+// 预测失败；进入每个 bin 前 queue<0，rng≥256 时跳过重归一化查表与输出）。
 #include "textflag.h"
 
 // func writeSigLastBatchedAsm(io *sigLastAsmIO)
@@ -42,15 +42,10 @@ sigloop:
 	SUBQ SI, BX
 	SHRQ $16, R10
 	MOVB R10, (R9)
-	ANDL $1, DX
-	XORL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQEQ R10, AX
+	CMOVQEQ SI, BX
 	CMPQ BX, $256
 	JGE nz_sig1_done
 	MOVL BX, SI
@@ -110,14 +105,10 @@ nz_sig1_done:
 	SUBQ SI, BX
 	SHRQ $8, R10
 	MOVB R10, (R15)
-	ANDL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQNE R10, AX
+	CMOVQNE SI, BX
 	CMPQ BX, $256
 	JGE nz_last0_done
 	MOVL BX, SI
@@ -181,14 +172,10 @@ zero_pos:
 	SUBQ SI, BX
 	SHRQ $8, R10
 	MOVB R10, (R9)
-	ANDL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQNE R10, AX
+	CMOVQNE SI, BX
 	CMPQ BX, $256
 	JGE z_sig0_done
 	MOVL BX, SI
@@ -255,15 +242,10 @@ tail:
 	SUBQ SI, BX
 	SHRQ $16, R10
 	MOVB R10, (R9)
-	ANDL $1, DX
-	XORL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQEQ R10, AX
+	CMOVQEQ SI, BX
 	CMPQ BX, $256
 	JGE tsig1_done
 	MOVL BX, SI
@@ -324,14 +306,10 @@ tail_sig0:
 	SUBQ SI, BX
 	SHRQ $8, R10
 	MOVB R10, (R9)
-	ANDL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQNE R10, AX
+	CMOVQNE SI, BX
 	CMPQ BX, $256
 	JGE tsig0_done
 	MOVL BX, SI
@@ -397,15 +375,10 @@ tail_last:
 	SUBQ SI, BX
 	SHRQ $16, R10
 	MOVB R10, (R15)
-	ANDL $1, DX
-	XORL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQEQ R10, AX
+	CMOVQEQ SI, BX
 	CMPQ BX, $256
 	JGE tlast1_done
 	MOVL BX, SI
@@ -468,14 +441,10 @@ tail_infer:
 	SUBQ SI, BX
 	SHRQ $8, R10
 	MOVB R10, (R15)
-	ANDL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQNE R10, AX
+	CMOVQNE SI, BX
 	CMPQ BX, $256
 	JGE tlast0_done
 	MOVL BX, SI

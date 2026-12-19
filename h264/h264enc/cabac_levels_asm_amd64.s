@@ -1,8 +1,8 @@
 //go:build amd64 && !noasm
 
-// 实现要点：状态索引用 LEA 合并平移，状态更新直接写字节；MPS/LPS 选择
-// 改为掩码算术（无分支，避免约四成不匹配导致的预测失败）；rng≥256 时
-// 跳过重归一化查表与输出检查（进入每个 bin 前 queue<0）。
+// 实现要点：状态索引用 LEA 合并平移，状态转移直接写行移位低位字节；
+// MPS/LPS 选择用 TEST+LEA+CMOV 无分支完成（约四成 bin 与 MPS 不同，消除
+// 预测失败；进入每个 bin 前 queue<0，rng≥256 时跳过重归一化查表与输出）。
 #include "textflag.h"
 
 // func writeLevelsBatchedAsm(io *levelsAsmIO)
@@ -57,15 +57,10 @@ levels_loop:
 	SUBQ SI, BX
 	SHRQ $16, R10
 	MOVB R10, (R12)
-	ANDL $1, DX
-	XORL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQEQ R10, AX
+	CMOVQEQ SI, BX
 	CMPQ BX, $256
 	JGE gt1_first_done
 	MOVL BX, SI
@@ -141,15 +136,10 @@ gt1_unary_loop:
 	SUBQ SI, BX
 	SHRQ $16, R10
 	MOVB R10, (R12)
-	ANDL $1, DX
-	XORL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQEQ R10, AX
+	CMOVQEQ SI, BX
 	CMPQ BX, $256
 	JGE gt1_unary_done
 	MOVL BX, SI
@@ -215,14 +205,10 @@ gt1_unary_loop_end:
 	SUBQ SI, BX
 	SHRQ $8, R10
 	MOVB R10, (R12)
-	ANDL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQNE R10, AX
+	CMOVQNE SI, BX
 	CMPQ BX, $256
 	JGE gt1_term_done
 	MOVL BX, SI
@@ -370,14 +356,10 @@ value_one:
 	SUBQ SI, BX
 	SHRQ $8, R10
 	MOVB R10, (R12)
-	ANDL $1, DX
-	NEGQ DX
-	MOVQ BX, R10
-	ANDQ DX, R10
-	ADDQ R10, AX
-	SUBQ BX, SI
-	ANDQ DX, SI
-	ADDQ SI, BX
+	TESTQ $1, DX
+	LEAQ (AX)(BX*1), R10
+	CMOVQNE R10, AX
+	CMOVQNE SI, BX
 	CMPQ BX, $256
 	JGE v1_dec_done
 	MOVL BX, SI
