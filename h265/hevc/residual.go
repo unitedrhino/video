@@ -476,73 +476,11 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 	// 位图直接给出扫描序首尾：firstSig 是最小扫描位（TrailingZeros），
 	// lastSig 是最大扫描位，替代旧实现逐位收集 posBuf 再取两端。
 	firstSig, lastSig := bits.TrailingZeros16(sigBits), 15-bits.LeadingZeros16(sigBits)
-	lastGreater1 := -1
-
-	// greater1 判定与等级回读共用一次降序遍历：判定结果即时落入 g1Bits
-	// 第 j 位（j 为处理序），回读端按同一顺序弹出。
-	var g1Bits uint16
-
-	numGreater1 := 0
-	greater1Ctx := 1
 	ctxBase := ctxSet * 4
 	if b.cIdx > 0 {
 		ctxBase += 16
 	}
-
-	low, crng := c.low, c.rng
-	state0 := unsafe.Pointer(&c.state[0])
-	var lastCtxUsed int
-	var lastG1 bool
-	for rem := sigBits; rem != 0; {
-		if numGreater1 >= 8 {
-			break
-		}
-		// 直接取剩余位图的最高位，替代 Reverse16 每轮两次查表；与
-		// 原扫描序列（扫描序从大到小）完全一致。
-		k := 15 - bits.LeadingZeros16(rem)
-		rem &^= 1 << uint(k)
-
-		sp := (*uint8)(unsafe.Add(state0,
-			uintptr(ctxCoeffAbsLevelGreater1Flag+ctxBase+min(3, greater1Ctx))))
-		s := *sp
-		next := binNext[crng>>6&3][s]
-		lps := next & 0xff
-		rr := crng - lps
-		mask := uint32(int32(rr<<(cabacBits+1)-low) >> 31)
-		low -= rr << (cabacBits + 1) & mask
-		crng = rr + (lps-rr)&mask
-		*sp = uint8(next >> (8 + mask&7) & 0x7f)
-		shift := renormShift[crng&511]
-		crng <<= shift
-		low <<= shift
-		if low&cabacMask == 0 {
-			c.low = low
-			c.refillShifted()
-			low = c.low
-		}
-		bin := uint32(int32(s)^int32(mask)) & 1
-		g1 := bin != 0
-		g1Bits |= uint16(bin) << uint(numGreater1)
-		numGreater1++
-
-		// 循环内只保留最后一轮的上下文状态，循环结束后统一写回。
-		lastCtxUsed = greater1Ctx
-		lastG1 = g1
-
-		nextCtx := greater1Ctx
-		if nextCtx > 0 {
-			nextCtx++
-		}
-		// g1=1 时上下文归零；用位掩码代替不可预测分支。
-		nextCtx &^= -int(bin)
-		greater1Ctx = nextCtx
-		if lastGreater1 < 0 && bin != 0 {
-			lastGreater1 = k
-		}
-	}
-	st.greater1Ctx = lastCtxUsed
-	st.lastGreater1 = lastG1
-	c.low, c.rng = low, crng
+	g1Bits, lastGreater1 := decodeGreater1Flags(c, sigBits, ctxBase, st)
 
 	var greater2 bool
 
@@ -556,32 +494,7 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 	}
 
 	hidden := p.signDataHidingEnabled && lastSig-firstSig > 3 && !b.transquantBypass
-
-	// 符号位按扫描下标 k 直接存位，后续按 k 读取，省去 popcount 对齐与
-	// 逐系数移位；隐藏符号位保持为 0，由下方 sumAbs 奇偶推回。
-	var signBits uint16
-
-	{
-		low, rngBits := c.low, c.rng<<(cabacBits+1)
-		for rem := sigBits; rem != 0; {
-			k := 15 - bits.LeadingZeros16(rem)
-			rem &^= 1 << uint(k)
-
-			if !(hidden && k == firstSig) {
-				low <<= 1
-				if low&cabacMask == 0 {
-					c.low = low
-					c.refill()
-					low = c.low
-				}
-				// low/rngBits 均小于 2^27，差值符号位可无分支判定相减。
-				ge := ^uint32(int32(low-rngBits) >> 31)
-				low -= rngBits & ge
-				signBits |= uint16(ge) & (1 << uint(k))
-			}
-		}
-		c.low = low
-	}
+	signBits := decodeSignFlags(c, sigBits, hidden, firstSig)
 
 	rice := 0
 	persistent := s.persistentRiceAdaptation
@@ -661,6 +574,86 @@ func decodeSubBlockLevels(c *cabac, s *sps, p *pps, coef []int32,
 
 		numSig++
 	}
+}
+
+// decodeGreater1Flags 独立处理子块 greater1_flag 循环，缩小外层栈帧避免
+// 寄存器溢出；与内联版本逐 bin 等价。
+func decodeGreater1Flags(c *cabac, sigBits uint16, ctxBase int, st *residualState) (uint16, int) {
+	lastGreater1 := -1
+	var g1Bits uint16
+	numGreater1 := 0
+	greater1Ctx := 1
+	low, crng := c.low, c.rng
+	state0 := unsafe.Pointer(&c.state[0])
+	var lastCtxUsed int
+	var lastG1 bool
+	for rem := sigBits; rem != 0; {
+		if numGreater1 >= 8 {
+			break
+		}
+		k := 15 - bits.LeadingZeros16(rem)
+		rem &^= 1 << uint(k)
+		sp := (*uint8)(unsafe.Add(state0,
+			uintptr(ctxCoeffAbsLevelGreater1Flag+ctxBase+min(3, greater1Ctx))))
+		s := *sp
+		next := binNext[crng>>6&3][s]
+		lps := next & 0xff
+		rr := crng - lps
+		mask := uint32(int32(rr<<(cabacBits+1)-low) >> 31)
+		low -= rr << (cabacBits + 1) & mask
+		crng = rr + (lps-rr)&mask
+		*sp = uint8(next >> (8 + mask&7) & 0x7f)
+		shift := renormShift[crng&511]
+		crng <<= shift
+		low <<= shift
+		if low&cabacMask == 0 {
+			c.low = low
+			c.refillShifted()
+			low = c.low
+		}
+		bin := uint32(int32(s)^int32(mask)) & 1
+		g1 := bin != 0
+		g1Bits |= uint16(bin) << uint(numGreater1)
+		numGreater1++
+		lastCtxUsed = greater1Ctx
+		lastG1 = g1
+		nextCtx := greater1Ctx
+		if nextCtx > 0 {
+			nextCtx++
+		}
+		nextCtx &^= -int(bin)
+		greater1Ctx = nextCtx
+		if lastGreater1 < 0 && bin != 0 {
+			lastGreater1 = k
+		}
+	}
+	st.greater1Ctx = lastCtxUsed
+	st.lastGreater1 = lastG1
+	c.low, c.rng = low, crng
+	return g1Bits, lastGreater1
+}
+
+// decodeSignFlags 独立处理符号旁路位循环。
+func decodeSignFlags(c *cabac, sigBits uint16, hidden bool, firstSig int) uint16 {
+	var signBits uint16
+	low, rngBits := c.low, c.rng<<(cabacBits+1)
+	for rem := sigBits; rem != 0; {
+		k := 15 - bits.LeadingZeros16(rem)
+		rem &^= 1 << uint(k)
+		if !(hidden && k == firstSig) {
+			low <<= 1
+			if low&cabacMask == 0 {
+				c.low = low
+				c.refill()
+				low = c.low
+			}
+			ge := ^uint32(int32(low-rngBits) >> 31)
+			low -= rngBits & ge
+			signBits |= uint16(ge) & (1 << uint(k))
+		}
+	}
+	c.low = low
+	return signBits
 }
 
 // boolToUint 把布尔值展开成 0/1，避免分支。
