@@ -5,26 +5,35 @@
 // 预测失败；进入每个 bin 前 queue<0，rng≥256 时跳过重归一化查表与输出）。
 #include "textflag.h"
 
-// func writeSigLastBatchedAsm(io *sigLastAsmIO)
-TEXT ·writeSigLastBatchedAsm(SB), NOSPLIT, $16-8
-	MOVQ io+0(FP), R10
-	MOVQ 0(R10), SI
-	MOVQ 8(R10), R8
-	MOVQ R8, 0(SP)
-	MOVQ 16(R10), R11
-	ADDQ R11, R8
-	MOVQ 24(R10), AX
-	MOVQ 32(R10), BX
-	MOVQ 40(R10), R13
-	MOVQ 48(R10), R11
+// func writeSigLastBatchedAsm(c *cabacEncoder, last, count, sigMask, sigBase, lastBase int)
+// cabacEncoder 偏移: low0 rng8 queue16 outstanding24 buf.ptr32 buf.len40
+// buf.cap48 pos56 state72（由 TestCABACEncoderAsmLayout 固定）。
+TEXT ·writeSigLastBatchedAsm(SB), NOSPLIT, $16-56
+	MOVQ c+0(FP), R10
+	LEAQ 72(R10), R15         // state base
+	MOVQ 32(R10), R8          // buf.ptr
+	MOVQ R8, 0(SP)            // buf start
+	MOVQ 40(R10), R11         // buf.len
+	ADDQ R11, R8              // write cursor
+	MOVQ 0(R10), AX           // low
+	MOVQ 8(R10), BX           // rng
+	MOVQ 16(R10), R13         // queue
+	MOVQ 24(R10), R11         // outstanding
 	MOVQ R11, 8(SP)
-	MOVQ 56(R10), DI
-	MOVQ 88(R10), R9
-	ADDQ SI, R9
-	MOVQ 96(R10), R15
-	ADDQ SI, R15
-	MOVQ 64(R10), R14
-	ADDQ R9, R14
+	MOVQ sigMask+24(FP), DI
+	MOVQ sigBase+32(FP), R9
+	ADDQ R15, R9
+	MOVQ lastBase+40(FP), R11
+	ADDQ R15, R11
+	MOVQ R11, R15             // lastPtr
+	MOVQ last+8(FP), R14      // end = min(last, count-2)
+	MOVQ count+16(FP), R11
+	SUBQ $2, R11
+	CMPQ R14, R11
+	JLE sig_end_ok
+	MOVQ R11, R14
+sig_end_ok:
+	ADDQ R9, R14              // endPtr
 	LEAQ ·cabacDecisionRowFlat(SB), R11
 	LEAQ ·cabacRenormPack(SB), R12
 sigloop:
@@ -359,9 +368,8 @@ tsig0_noout:
 	INCQ R8
 tsig0_done:
 tail_last:
-	MOVQ io+0(FP), R10
-	MOVQ 72(R10), SI
-	MOVQ 80(R10), DX
+	MOVQ last+8(FP), SI
+	MOVQ count+16(FP), DX
 	SUBQ $1, DX
 	CMPQ SI, DX
 	JGE tail_infer
@@ -495,13 +503,14 @@ tlast0_noout:
 tlast0_done:
 
 finish:
-	MOVQ io+0(FP), R10
+	MOVQ c+0(FP), R10
 	MOVQ 0(SP), R11
 	SUBQ R11, R8
-	MOVQ R8, 16(R10)
-	MOVQ AX, 24(R10)
-	MOVQ BX, 32(R10)
-	MOVQ R13, 40(R10)
+	MOVQ R8, 40(R10)          // buf.len
+	MOVQ R8, 56(R10)          // pos
+	MOVQ AX, 0(R10)           // low
+	MOVQ BX, 8(R10)           // rng
+	MOVQ R13, 16(R10)         // queue
 	MOVQ 8(SP), R11
-	MOVQ R11, 48(R10)
+	MOVQ R11, 24(R10)         // outstanding
 	RET

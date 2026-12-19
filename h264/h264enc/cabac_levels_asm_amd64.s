@@ -5,26 +5,28 @@
 // 预测失败；进入每个 bin 前 queue<0，rng≥256 时跳过重归一化查表与输出）。
 #include "textflag.h"
 
-// func writeLevelsBatchedAsm(io *levelsAsmIO)
-TEXT ·writeLevelsBatchedAsm(SB), NOSPLIT, $96-8
-	MOVQ io+0(FP), R10
-	MOVQ 0(R10), R15          // state base
-	MOVQ 8(R10), R8           // buf base
+// func writeLevelsBatchedAsm(c *cabacEncoder, coeffs *int16, coeffLen, levelBase int)
+// cabacEncoder 偏移: low0 rng8 queue16 outstanding24 buf.ptr32 buf.len40
+// buf.cap48 pos56 state72（由 TestCABACEncoderAsmLayout 固定）。
+TEXT ·writeLevelsBatchedAsm(SB), NOSPLIT, $96-32
+	MOVQ c+0(FP), R10
+	LEAQ 72(R10), R15         // state base
+	MOVQ 32(R10), R8          // buf.ptr
 	MOVQ R8, 0(SP)            // buf start
-	MOVQ 16(R10), R11         // bufLen
+	MOVQ 40(R10), R11         // buf.len
 	ADDQ R11, R8              // write cursor
-	MOVQ 24(R10), AX          // low
-	MOVQ 32(R10), BX          // rng
-	MOVQ 40(R10), R13         // queue
-	MOVQ 48(R10), R11
-	MOVQ R11, 8(SP)           // outstanding
-	MOVQ 56(R10), SI          // coeffs base
+	MOVQ 0(R10), AX           // low
+	MOVQ 8(R10), BX           // rng
+	MOVQ 16(R10), R13         // queue
+	MOVQ 24(R10), R11         // outstanding
+	MOVQ R11, 8(SP)
+	MOVQ coeffs+8(FP), SI
 	MOVQ SI, 64(SP)           // coeffs start
-	MOVQ 64(R10), R9          // coeffLen
+	MOVQ coeffLen+16(FP), R9
 	DECQ R9
 	SHLQ $1, R9
 	ADDQ SI, R9               // last coeff pointer
-	MOVQ 72(R10), R11         // levelBase
+	MOVQ levelBase+24(FP), R11
 	MOVQ R11, 72(SP)
 	XORQ DI, DI               // node = 0
 	LEAQ ·cabacDecisionRowFlat(SB), R14
@@ -466,13 +468,14 @@ sign_done:
 	JMP levels_loop
 
 finish:
-	MOVQ io+0(FP), R10
+	MOVQ c+0(FP), R10
 	MOVQ 0(SP), R11
 	SUBQ R11, R8
-	MOVQ R8, 16(R10)
-	MOVQ AX, 24(R10)
-	MOVQ BX, 32(R10)
-	MOVQ R13, 40(R10)
+	MOVQ R8, 40(R10)          // buf.len
+	MOVQ R8, 56(R10)          // pos
+	MOVQ AX, 0(R10)           // low
+	MOVQ BX, 8(R10)           // rng
+	MOVQ R13, 16(R10)         // queue
 	MOVQ 8(SP), R11
-	MOVQ R11, 48(R10)
+	MOVQ R11, 24(R10)         // outstanding
 	RET
