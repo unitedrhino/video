@@ -186,11 +186,58 @@ func (d *ctuDecoder) sliceAt(x, y int) *sliceHeader {
 	return d.slices[d.ctbSlice[rs]]
 }
 
+// deblockCtx 保存单方向整幅图固定的去块参数，避免每条边界重复取平面、
+// 求步长与掩码等逐边开销；deblock 每个方向构建一次。
+type deblockCtx struct {
+	luma8    []uint8
+	luma16   []uint16
+	stride   int
+	step     int
+	line     int
+	deep     bool
+	bitDepth int
+	chromaOn bool
+	// chromaMaskX/Y 为 8*subWidthC-1 与 8*subHeightC-1，模运算等价按位与。
+	chromaMaskX, chromaMaskY int
+	picW, picH               int
+	ctb                      int
+	mvWidth                  int
+	minTbLog2                int
+	minTbWidth               int
+}
+
 // deblock 依规范 8.7.2 先滤垂直边再滤水平边，独立行带可并行，失败时停止后续方向并返回错误。
 func (d *ctuDecoder) deblock() error {
 	w, h := int(d.s.picWidthInLumaSamples), int(d.s.picHeightInLumaSamples)
 
+	deep := d.pic.deep()
+	var luma8 []uint8
+	var luma16 []uint16
+	var stride int
+	if deep {
+		luma16, stride = d.pic.plane16(0)
+	} else {
+		luma8, stride = d.pic.plane8(0)
+	}
+
+	c := &deblockCtx{
+		luma8: luma8, luma16: luma16, stride: stride, deep: deep,
+		bitDepth:    d.pic.BitDepth,
+		chromaOn:    d.s.chromaArrayType() != 0,
+		chromaMaskX: 8*int(d.s.subWidthC) - 1,
+		chromaMaskY: 8*int(d.s.subHeightC) - 1,
+		picW:        w, picH: h,
+		ctb:        1<<d.s.ctbLog2SizeY - 1,
+		mvWidth:    d.mvWidth,
+		minTbLog2:  d.minTbLog2,
+		minTbWidth: d.minTbWidth,
+	}
+
 	for _, vertical := range []bool{true, false} {
+		c.step, c.line = 1, c.stride
+		if !vertical {
+			c.step, c.line = c.stride, 1
+		}
 		if err := d.overRows((h+7)/8, func(r0, r1 int) {
 			// 每个并行行带独占缓冲，避免转置内核导致每条边界分配。
 			var scratch *[64]uint8
@@ -225,7 +272,7 @@ func (d *ctuDecoder) deblock() error {
 						}
 					}
 
-					d.deblockEdge(x, y, vertical, scratch)
+					d.deblockEdgeCtx(c, x, y, vertical, scratch)
 				}
 			}
 		}); err != nil {
@@ -235,15 +282,15 @@ func (d *ctuDecoder) deblock() error {
 	return nil
 }
 
-func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
+// deblockEdgeCtx 沿用原 deblockEdge 逻辑，参数由调用方按方向预取的 ctx 提供，
+// 消除每条边重复的平面查找、步长与掩码计算。
+func (d *ctuDecoder) deblockEdgeCtx(c *deblockCtx, x, y int, vertical bool, scratch *[64]uint8) {
 
 	// The two sides share a coding tree block unless the edge sits on one of
 	// its boundaries, and 8.7.2 only asks about tiles and slices when they do.
-	ctb := 1<<d.s.ctbLog2SizeY - 1
-
-	across := x&ctb == 0
+	across := x&c.ctb == 0
 	if !vertical {
-		across = y&ctb == 0
+		across = y&c.ctb == 0
 	}
 
 	sl := d.sliceAt(x, y)
@@ -251,26 +298,12 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 		return
 	}
 
-	deep := d.pic.deep()
-	var luma8 []uint8
-	var luma16 []uint16
-	var stride int
-	if deep {
-		luma16, stride = d.pic.plane16(0)
-	} else {
-		luma8, stride = d.pic.plane8(0)
-	}
-
-	step, line := 1, stride
-	if !vertical {
-		step, line = stride, 1
-	}
-
-	base := y*stride + x
-	picW, picH := int(d.s.picWidthInLumaSamples), int(d.s.picHeightInLumaSamples)
-	bitDepth := d.pic.BitDepth
-	chromaOn := d.s.chromaArrayType() != 0
-	chromaMaskX, chromaMaskY := 8*d.s.subWidthC-1, 8*d.s.subHeightC-1
+	base := y*c.stride + x
+	line, step := c.line, c.step
+	picW, picH := c.picW, c.picH
+	bitDepth := c.bitDepth
+	chromaOn := c.chromaOn
+	chromaMaskX, chromaMaskY := c.chromaMaskX, c.chromaMaskY
 
 	var (
 		plan     [2]lumaPlan
@@ -299,7 +332,7 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 			continue
 		}
 
-		qi := (qy>>2)*d.mvWidth + qx>>2
+		qi := (qy>>2)*c.mvWidth + qx>>2
 		q := &d.blk[qi]
 		tu, pu := q.tuV, q.puV
 		if !vertical {
@@ -307,7 +340,7 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 		}
 		bs := 0
 		if tu || pu {
-			pi := (py>>2)*d.mvWidth + px>>2
+			pi := (py>>2)*c.mvWidth + px>>2
 			p := &d.blk[pi]
 			switch {
 			case p.intra || q.intra:
@@ -330,7 +363,9 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 			continue
 		}
 
-		pt, qt := d.tbIndex(px, py), d.tbIndex(qx, qy)
+		// tbIndex 为 (y>>minTbLog2)*minTbWidth+x>>minTbLog2，内联消乘法开销。
+		pt := (py>>c.minTbLog2)*c.minTbWidth + px>>c.minTbLog2
+		qt := (qy>>c.minTbLog2)*c.minTbWidth + qx>>c.minTbLog2
 
 		qp := (int32(d.qpY[pt]) + int32(d.qpY[qt]) + 1) >> 1
 
@@ -340,10 +375,10 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 
 		if beta, tc := betaTc(qp, bs, sl, bitDepth); beta != 0 && tc != 0 {
 			lumaAny = true
-			if deep {
-				plan[k>>2] = deblockLumaPlan(luma16, base+k*line, line, step, beta, tc)
+			if c.deep {
+				plan[k>>2] = deblockLumaPlan(c.luma16, base+k*line, line, step, beta, tc)
 			} else {
-				plan[k>>2] = deblockLumaPlan8(luma8, base+k*line, line, step, beta, tc)
+				plan[k>>2] = deblockLumaPlan8(c.luma8, base+k*line, line, step, beta, tc)
 			}
 		}
 
@@ -371,10 +406,10 @@ func (d *ctuDecoder) deblockEdge(x, y int, vertical bool, scratch *[64]uint8) {
 		return
 	}
 
-	if deep {
-		deblockLumaEdge(luma16, base, line, step, plan, bitDepth, noP, noQ, scratch)
+	if c.deep {
+		deblockLumaEdge(c.luma16, base, line, step, plan, bitDepth, noP, noQ, scratch)
 	} else {
-		deblockLumaEdge(luma8, base, line, step, plan, bitDepth, noP, noQ, scratch)
+		deblockLumaEdge(c.luma8, base, line, step, plan, bitDepth, noP, noQ, scratch)
 	}
 }
 
