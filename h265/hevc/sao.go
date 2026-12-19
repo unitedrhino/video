@@ -238,6 +238,12 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P, hasN
 		return nil
 	}
 
+	// 无禁滤块且 tile/slice 不阻断邻域时,可用性检查对图内任意样本恒为真,
+	// 走整行快路径:消除逐样本可用性/禁滤判断,行内核每行一次调用。
+	if !hasNoFilter && d.saoEdgesUnblocked() {
+		return saoPlaneClean(d, plane, src, stride, cIdx, w, h, maxV, shift, ctbW, ctbH, picW)
+	}
+
 	// Every block reads the copy and writes only its own samples, so the
 	// blocks spread over the workers once the copy is in place.
 	// tbIndex 在滤波坐标下等价于 (y*sh>>minTbLog2)*minTbWidth + x*sw>>minTbLog2：
@@ -434,18 +440,74 @@ func saoPlane[P pixel](d *ctuDecoder, plane []P, stride, cIdx int, src []P, hasN
 	})
 }
 
-func (d *ctuDecoder) saoEnabled(ctb, cIdx int) bool {
-	if d.sao[ctb][cIdx].typeIdx == saoOff {
-		return false
-	}
+// saoEdgesUnblocked 报告 Edge 邻域可用性是否对图内全部样本恒为真:
+// 仅单切片且 tile 滤波不被阻断时成立,此时 saoNeighbour 只剩越界判断,
+// 而越界已由行范围钳制排除,逐样本检查可整体省去;多切片保持通用路径
+// (含跨 slice 禁滤语义)。
+func (d *ctuDecoder) saoEdgesUnblocked() bool {
+	return d.p.loopFilterAcrossTiles && len(d.slices) == 1
+}
 
-	sl := d.slices[d.ctbSlice[ctb]]
+// saoPlaneClean 在邻域可用性恒真且无禁滤块时执行 saoPlane 的整行快路径:
+// 行内核按 CTB 每行一次调用,消除逐样本 saoSample、切片查找与几何判断;
+// 可用性恒真时 CTB 首末列也可走行内核,整行一次调用。纯 Band CTB 只读
+// 本块样本并按行序原地写回本块样本,各行读数仍是滤波前原值,原地安全。
+func saoPlaneClean[P pixel](d *ctuDecoder, plane, src []P, stride, cIdx, w, h int, maxV int32, shift, ctbW, ctbH, picW int) error {
+	return d.overRows(len(d.sao), func(c0, c1 int) {
+		for ctb := c0; ctb < c1; ctb++ {
+			if !d.saoEnabled(ctb, cIdx) {
+				continue
+			}
 
-	if cIdx == 0 {
-		return sl.saoLuma
-	}
+			p := &d.sao[ctb][cIdx]
 
-	return sl.saoChroma
+			x0, y0 := ctb%picW*ctbW, ctb/picW*ctbH
+			yEnd := min(y0+ctbH, h)
+			band := p.typeIdx == saoBand
+
+			var bandPlan saoBandPlan
+			useBandPlan := false
+			if band && saoUseSIMD8(shift) && maxV == 255 {
+				bandPlan = makeSaoBandPlan(p.band, &p.offset, shift)
+				useBandPlan = true
+			}
+
+			a := eoOffsets[p.class][0]
+			b := eoOffsets[p.class][1]
+
+			for y := y0; y < yEnd; y++ {
+				// Band:只读本块样本并写回本块样本,原地安全。
+				if band {
+					base := y*stride + x0
+					if useBandPlan {
+						saoBandRowPlan(plane[base:], plane[base:], min(ctbW, w-x0), &bandPlan, maxV)
+					} else {
+						saoBandRow(plane[base:], plane[base:], min(ctbW, w-x0), p.band, &p.offset, shift, maxV)
+					}
+
+					continue
+				}
+
+				// Edge:邻行越界时本行全部样本不滤波。
+				if y+a[1] < 0 || y+a[1] >= h || y+b[1] < 0 || y+b[1] >= h {
+					continue
+				}
+
+				// 列范围钳制:水平邻域越界样本保持原值;可用性恒真,
+				// 首末列无需逐样本检查,整行一次行内核。
+				xlo := max(x0, max(-a[0], -b[0]))
+				xhi := min(min(x0+ctbW, w), w-max(a[0], b[0]))
+				if xlo >= xhi {
+					continue
+				}
+
+				base := y*stride + xlo
+				saoEdgeRow(plane[base:], src[base:],
+					src[base+a[1]*stride+a[0]:], src[base+b[1]*stride+b[0]:],
+					xhi-xlo, &p.offset, maxV)
+			}
+		}
+	})
 }
 
 // saoSample is 8.7.3 for one sample, for the block edges where a neighbour may
@@ -594,4 +656,20 @@ func saoEdgeRow[P pixel](dst, src, na, nb []P, n int, offset *[4]int32, maxV int
 // slice boundary that filtering may not cross.
 func (d *ctuDecoder) saoNeighbour(x, y int, off [2]int, sw, sh int) bool {
 	return d.filterEdge(x*sw, y*sh, (x+off[0])*sw, (y+off[1])*sh)
+}
+
+// saoEnabled 报告一个 CTB 在分量 cIdx 上是否执行偏移滤波:类型非 Off 且
+// 所属切片头允许该分量。
+func (d *ctuDecoder) saoEnabled(ctb, cIdx int) bool {
+	if d.sao[ctb][cIdx].typeIdx == saoOff {
+		return false
+	}
+
+	sl := d.slices[d.ctbSlice[ctb]]
+
+	if cIdx == 0 {
+		return sl.saoLuma
+	}
+
+	return sl.saoChroma
 }
