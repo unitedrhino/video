@@ -627,9 +627,9 @@ func mbWrite(enc *encoderT, skipRefOff int, chromaRef [2]int) {
 	strideU := uintptr(enc.dec.Stride[1])
 	strideV := uintptr(enc.dec.Stride[2])
 	// 平面内偏移 = 行偏移 + 宏块列偏移(decBand 行号局部化)
-	offY := uintptr(enc.mb.y) * 16 * stride0 + x16
-	offU := uintptr(enc.mb.y) * 8 * strideU + x8
-	offV := uintptr(enc.mb.y) * 8 * strideV + x8
+	offY := uintptr(enc.mb.y)*16*stride0 + x16
+	offU := uintptr(enc.mb.y)*8*strideU + x8
+	offV := uintptr(enc.mb.y)*8*strideV + x8
 	if enc.slice.decBand {
 		loc := uintptr(enc.slice.startRow)
 		offY -= loc * 16 * stride0
@@ -642,10 +642,17 @@ func mbWrite(enc *encoderT, skipRefOff int, chromaRef [2]int) {
 		offV += (strideV + 1) * 8
 	}
 	// 最远访问点显式边界检查:短平面输入保持原逐字节读写的越界 panic 语义,
-	// 其后的行列拷贝经 SliceData 指针访问不再逐字节检查
-	_ = enc.dec.Yuv[0][offY+15*stride0+15]
-	_ = enc.dec.Yuv[1][offU+7*strideU+7]
-	_ = enc.dec.Yuv[2][offV+7*strideV+7]
+	// 其后的行列拷贝经 SliceData 指针访问不再逐字节检查；合法输入不触碰
+	// 右下像素，避免每宏块带入一次无关缓存行加载。
+	if endY := offY + 15*stride0 + 15; endY >= uintptr(len(enc.dec.Yuv[0])) {
+		_ = enc.dec.Yuv[0][endY]
+	}
+	if endU := offU + 7*strideU + 7; endU >= uintptr(len(enc.dec.Yuv[1])) {
+		_ = enc.dec.Yuv[1][endU]
+	}
+	if endV := offV + 7*strideV + 7; endV >= uintptr(len(enc.dec.Yuv[2])) {
+		_ = enc.dec.Yuv[2][endV]
+	}
 	srcY := unsafe.Pointer(unsafe.SliceData(enc.dec.Yuv[0]))
 	srcU := unsafe.Pointer(unsafe.SliceData(enc.dec.Yuv[1]))
 	srcV := unsafe.Pointer(unsafe.SliceData(enc.dec.Yuv[2]))
@@ -658,29 +665,52 @@ func mbWrite(enc *encoderT, skipRefOff int, chromaRef [2]int) {
 	*(*uint8)(unsafe.Add(dst, 34)) = *(*uint8)(unsafe.Add(dst, 48+topCol+24+7))
 	// 顶行段是连续字节，直接整段拷贝；左列段按行跨 stride 取单字节后
 	// 合并为机器字写回，避免逐字节循环的写放大开销。
-	var leftY0, leftY1 uint64
 	colY := unsafe.Add(srcY, offY+15)
-	for i := uintptr(0); i < 8; i++ {
-		leftY0 |= uint64(*(*uint8)(unsafe.Add(colY, i*stride0))) << (i * 8)
-		leftY1 |= uint64(*(*uint8)(unsafe.Add(colY, (i+8)*stride0))) << (i * 8)
-	}
+	// 展开 16 行左列取字节，避免循环依赖链并让独立加载并行发出。
+	leftY0 := uint64(*(*uint8)(colY)) |
+		uint64(*(*uint8)(unsafe.Add(colY, stride0)))<<8 |
+		uint64(*(*uint8)(unsafe.Add(colY, 2*stride0)))<<16 |
+		uint64(*(*uint8)(unsafe.Add(colY, 3*stride0)))<<24 |
+		uint64(*(*uint8)(unsafe.Add(colY, 4*stride0)))<<32 |
+		uint64(*(*uint8)(unsafe.Add(colY, 5*stride0)))<<40 |
+		uint64(*(*uint8)(unsafe.Add(colY, 6*stride0)))<<48 |
+		uint64(*(*uint8)(unsafe.Add(colY, 7*stride0)))<<56
+	leftY1 := uint64(*(*uint8)(unsafe.Add(colY, 8*stride0))) |
+		uint64(*(*uint8)(unsafe.Add(colY, 9*stride0)))<<8 |
+		uint64(*(*uint8)(unsafe.Add(colY, 10*stride0)))<<16 |
+		uint64(*(*uint8)(unsafe.Add(colY, 11*stride0)))<<24 |
+		uint64(*(*uint8)(unsafe.Add(colY, 12*stride0)))<<32 |
+		uint64(*(*uint8)(unsafe.Add(colY, 13*stride0)))<<40 |
+		uint64(*(*uint8)(unsafe.Add(colY, 14*stride0)))<<48 |
+		uint64(*(*uint8)(unsafe.Add(colY, 15*stride0)))<<56
 	*(*uint64)(dst) = leftY0
 	*(*uint64)(unsafe.Add(dst, 8)) = leftY1
-	copy(unsafe.Slice((*uint8)(unsafe.Add(dst, 48+topCol)), 16),
-		unsafe.Slice((*uint8)(unsafe.Add(srcY, offY+15*stride0)), 16))
+	topY := unsafe.Add(srcY, offY+15*stride0)
+	topDst := unsafe.Add(dst, 48+topCol)
+	*(*uint64)(topDst) = *(*uint64)(topY)
+	*(*uint64)(unsafe.Add(topDst, 8)) = *(*uint64)(unsafe.Add(topY, 8))
 	// 色度 U/V:左邻段偏移 16(U)/24(V),顶行段偏移 64(U)/72(V)。
 	// 顶行各 8 字节连续；左列 8 行合并为一个机器字写回。
-	var leftU, leftV uint64
 	colU := unsafe.Add(srcU, offU+7)
 	colV := unsafe.Add(srcV, offV+7)
-	for i := uintptr(0); i < 8; i++ {
-		leftU |= uint64(*(*uint8)(unsafe.Add(colU, i*strideU))) << (i * 8)
-		leftV |= uint64(*(*uint8)(unsafe.Add(colV, i*strideV))) << (i * 8)
-	}
+	leftU := uint64(*(*uint8)(colU)) |
+		uint64(*(*uint8)(unsafe.Add(colU, strideU)))<<8 |
+		uint64(*(*uint8)(unsafe.Add(colU, 2*strideU)))<<16 |
+		uint64(*(*uint8)(unsafe.Add(colU, 3*strideU)))<<24 |
+		uint64(*(*uint8)(unsafe.Add(colU, 4*strideU)))<<32 |
+		uint64(*(*uint8)(unsafe.Add(colU, 5*strideU)))<<40 |
+		uint64(*(*uint8)(unsafe.Add(colU, 6*strideU)))<<48 |
+		uint64(*(*uint8)(unsafe.Add(colU, 7*strideU)))<<56
+	leftV := uint64(*(*uint8)(colV)) |
+		uint64(*(*uint8)(unsafe.Add(colV, strideV)))<<8 |
+		uint64(*(*uint8)(unsafe.Add(colV, 2*strideV)))<<16 |
+		uint64(*(*uint8)(unsafe.Add(colV, 3*strideV)))<<24 |
+		uint64(*(*uint8)(unsafe.Add(colV, 4*strideV)))<<32 |
+		uint64(*(*uint8)(unsafe.Add(colV, 5*strideV)))<<40 |
+		uint64(*(*uint8)(unsafe.Add(colV, 6*strideV)))<<48 |
+		uint64(*(*uint8)(unsafe.Add(colV, 7*strideV)))<<56
 	*(*uint64)(unsafe.Add(dst, 16)) = leftU
 	*(*uint64)(unsafe.Add(dst, 24)) = leftV
-	copy(unsafe.Slice((*uint8)(unsafe.Add(dst, 48+topCol+16)), 8),
-		unsafe.Slice((*uint8)(unsafe.Add(srcU, offU+7*strideU)), 8))
-	copy(unsafe.Slice((*uint8)(unsafe.Add(dst, 48+topCol+24)), 8),
-		unsafe.Slice((*uint8)(unsafe.Add(srcV, offV+7*strideV)), 8))
+	*(*uint64)(unsafe.Add(dst, 48+topCol+16)) = *(*uint64)(unsafe.Add(srcU, offU+7*strideU))
+	*(*uint64)(unsafe.Add(dst, 48+topCol+24)) = *(*uint64)(unsafe.Add(srcV, offV+7*strideV))
 }
