@@ -308,7 +308,7 @@ func eachWidth(t *testing.T, f func(t *testing.T)) {
 		return
 	}
 
-	old := useAVX512
+	old := wideKernelsEnabled()
 	setWideKernels(true)
 	defer setWideKernels(old)
 

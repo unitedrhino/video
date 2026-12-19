@@ -4,4 +4,6 @@ package hevc
 
 func wideKernels() bool { return false }
 
+func wideKernelsEnabled() bool { return false }
+
 func setWideKernels(bool) {}
