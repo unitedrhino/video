@@ -37,20 +37,17 @@ If a camera sends H.265 and the player only accepts H.264, use `transcode.New` f
 
 ## H.265 → H.264 benchmarks vs FFmpeg
 
-**Standalone test** with the bundled 720p clip on four logical CPUs, four runs per encoder. The outputs differed in size by 0.86%. Median wall time was 3.856 s for Go and 2.654 s for FFmpeg/libx264. Median peak RSS was 38.5 MiB and 136.2 MiB, respectively. Both outputs decoded to all 300 frames.
+**v0.3.0 four-round re-measurement** on the same x86-64 KVM host (Xeon Gold 6240R, four pinned logical CPUs) compares Go against single-process, single-thread FFmpeg 7.1.6 libx264 (`veryfast`/`zerolatency`, CRF 23.5 for four-way and 720p, calibrated CRF 27.5 for real long footage). Go was built with Go 1.27.5, `GOEXPERIMENT=simd`, `GOAMD64=v1`, `CGO_ENABLED=0`, `-pgo=off`, `GOMAXPROCS=4`, with no FFmpeg/libx264/vendor dynamic library calls.
 
-The **[four-stream 1080p30 benchmark](benchmarks/1080p/)** includes direct calls to FFmpeg libraries. Four independent pipelines processed the same ten-second synthetic clip on four logical CPUs. In the two single-process runs, Go and FFmpeg/libx264 took a median 23.10 s and 13.36 s respectively. Median sampled peak PSS was 212.4 MiB for Go and 320.6 MiB for FFmpeg. Go output was 0.76% larger with 0.76 dB lower luma PSNR. All four configurations took longer than ten seconds. PSS apportions shared pages, so keep these results separate from the single-stream 720p peak RSS figures. For the v0.3.0 re-measurement after the pure-Go optimizations and default changes, VA-API hardware results, and stream compatibility notes, see [PERFORMANCE.md](PERFORMANCE.md).
+| Scenario | Go CPU / FFmpeg | Go wall / FFmpeg | Go PSS / FFmpeg | Output size Δ | Y-PSNR Δ |
+|---|---:|---:|---:|---:|---:|
+| Four-way 1080p30, 300-frame synthetic clips | 1.025× (43.11 s / 42.07 s) | 1.022× (10.94 s / 10.71 s) | 0.638× (199.8 / 313.1 MiB) | +2.35% | −0.349 dB |
+| Single-stream 720p, 300 frames | 1.007× (4.50 s / 4.46 s) | 0.616× (2.77 s / 4.49 s) | 0.439× (30.5 / 69.6 MiB) | −1.05% | −0.395 dB |
+| Single-stream 1080p30, 18,000-frame real footage | 0.934× (478.02 s / 511.89 s) | 0.629× (323.40 s / 513.76 s) | 0.895× (85.5 / 95.5 MiB) | −0.64% | +0.028 dB |
 
-The table also includes 1080p30 file tests from before the library was extracted. Each row compares the same input on the same platform. CPU time sums work across threads. Size and luma PSNR deltas use FFmpeg as the reference.
+All four-way and long-film outputs independently decode as H.264 Main, 1920×1080, yuv420p with complete frame counts, and every Go round is byte-identical. The 720p and 18,000-frame paths use the streaming `examples/transcode` example so neither input nor output is buffered whole in memory. The 600-second real-time RTSP file-source test through isolated ZLM also passed all four rounds: Go CPU was 0.985× FFmpeg, median wall 603.12 s (≤ source duration ×1.05), peak PSS 0.795×, with all 18,000 frames received and independently decoded without errors each round (the source is a file, not a real camera). Per-round ranges, PSNR logs, VA-API hardware evidence and reproduction steps are in [PERFORMANCE.md](PERFORMANCE.md).
 
-| Platform and frames | Video path | Library CPU time | FFmpeg CPU time | Output size Δ | Y-PSNR Δ |
-|---|---|---:|---:|---:|---:|
-| x86-64 KVM · 720p · 300 | Standalone pure Go, PGO off | 6.412 s | 5.520 s | −0.86% | −0.333 dB |
-| x86-64 KVM · 1080p · 18,000 | Pure Go Main/CABAC + PGO | 344.16 s | 351.09 s | +2.91% | −0.472 dB |
-| RK3576 · 1080p · 300 | Pure Go Main/CABAC | 36.49 s | 46.33 s | +4.12% | +0.045 dB |
-| RK3576 · 1080p · 300 | MPP hardware | 2.216 s | 46.328 s | +44.36% | Unreliable pairing |
-
-**The ten-minute file** took 342.22 s of wall time in pure Go, with about 2% less CPU time than FFmpeg. The build used the `avsvr` encoding settings and a profile for Go's profile-guided optimization (PGO). **The short RK3576 hardware run** took 3.971 s of wall time versus 7.244 s for FFmpeg/libx264. The larger hardware output and unmatched quality limit this comparison.
+**Historical baseline (v0.2.0)**: before extraction, standalone 720p ×300 used 6.412 s CPU / 3.856 s wall / 39,398 KiB RSS for Go and 5.520 s / 2.654 s / 139,490 KiB for FFmpeg/libx264 CRF 23.5; four-way 1080p30 used 70.55 s CPU / 23.10 s wall / 212.4 MiB PSS for Go and 44.65 s / 13.36 s / 320.6 MiB for FFmpeg libraries. Against that baseline, v0.3.0 four-way CPU is about 38.9% lower and wall time about 52.6% lower. Historical RK3576 MPP runs and older records remain in PERFORMANCE.md.
 
 [Results, standalone measurements and reproduction steps](PERFORMANCE.md) · [Automatic hardware acceleration](#automatic-hardware-acceleration)
 
@@ -58,7 +55,7 @@ The table also includes 1080p30 file tests from before the library was extracted
 
 With Go 1.25 or later, install the [package you need](#capability-matrix) in your own project. Run `go get github.com/unitedrhino/video/h265/transcode@v0.3.0` for pure-Go transcoding, `go get github.com/unitedrhino/video/h265/rkmpp@v0.3.0` for RK3576 hardware selection, or `go get github.com/unitedrhino/video/h265/vaapi@v0.3.0` for VA-API hardware selection. Import the packages in your code, then run `go mod tidy`.
 
-To try transcoding, run this [short file example](examples/transcode/main.go) from the repository root. It reads the bundled 10-frame clip into memory and writes a 1280×720 H.264 elementary stream using pure Go.
+To try transcoding, run this [short file example](examples/transcode/main.go) from the repository root. It streams stdin along NAL boundaries, writes each H.264 access unit immediately, and produces a 1280×720 elementary stream using pure Go without buffering the whole input or output.
 
 ```bash
 out=$(mktemp -d)
@@ -66,7 +63,7 @@ CGO_ENABLED=0 go run ./examples/transcode < h265/hevc/testdata/realworld_720p.h2
 echo "$out/sample.h264"
 ```
 
-**Did the last frame make it through?** The test pattern has 10 frames numbered 0 through 9 in the top left corner. With the example settings, one `Feed` call takes the entire clip and returns 9 frames. At end of stream, `Flush` returns the last frame. The number of buffered frames varies by stream. After writing both batches, use a decoder that supports H.264 Main or run this optional `ffprobe` check. Expect `h264,Main,1280,720,10`.
+**Did the last frame make it through?** The test pattern has 10 frames numbered 0 through 9 in the top left corner. The example feeds the short sample as a chunk, producing 9 frames before EOF and the last frame from `Flush`. The number of buffered frames varies by stream. After writing all results, use a decoder that supports H.264 Main or run this optional `ffprobe` check. Expect `h264,Main,1280,720,10`.
 
 ```bash
 ffprobe -v error -select_streams v:0 -count_frames \
@@ -208,7 +205,7 @@ From v0.3.0 the default `Options` produce a **different bitstream** than v0.2.0;
 - **P-frame QP mixing is on by default**. When `CABAC` is on and `QPInter` is higher than `QP`, the first of every four P frames uses `QPInter-1`, trading roughly 1–2% more bits for luma PSNR closer to FFmpeg at the same size. Set `DisablePFrameQPMix: true` to use `QPInter` for every P frame.
 - **The direct `h264enc` API is unchanged**: `RunParam.Deblock` keeps its existing bool semantics (explicitly enable deblocking).
 
-Quality comparison against FFmpeg/libx264 (output size and luma PSNR): 1080p testsrc2 ×300 frames 10,173,757 B/47.170 dB (FFmpeg 9,939,679 B/47.520 dB, +2.36%/−0.350 dB); 720p ×300 frames 4,979,379 B/45.898 dB (5,031,982 B/46.292 dB, −1.05%/−0.395 dB); real footage 1,800 frames 11,015,030 B/47.336 dB (11,134,756 B/47.313 dB, −1.08%/+0.023 dB). All three stay within ±5% size and 0.5 dB PSNR of FFmpeg.
+Quality comparison against FFmpeg/libx264 (output size and luma PSNR): 1080p testsrc2 ×300 frames 10,173,757 B/47.170 dB (FFmpeg 9,939,679 B/47.520 dB, +2.35%/−0.349 dB); 720p ×300 frames 4,979,379 B/45.898 dB (5,031,982 B/46.292 dB, −1.05%/−0.395 dB); real footage 1,800 frames 11,015,030 B/47.336 dB (FFmpeg 11,110,029 B/47.316 dB, −0.86%/+0.020 dB); full 18,000 frames 110,580,915 B/47.347 dB (111,293,735 B/47.319 dB, −0.64%/+0.028 dB). Output size differences stay within ±5% and luma PSNR within 0.5 dB.
 
 ### Automatic hardware acceleration
 

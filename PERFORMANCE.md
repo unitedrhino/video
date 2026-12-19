@@ -56,7 +56,7 @@ Linux x86-64 KVM，Intel Xeon Gold 6240R，Go 1.25.4，`CGO_ENABLED=0`，PGO 关
 
 ### 本地复现 · Reproduce on Linux
 
-在仓库根目录用 Bash 执行，准备 Go、`taskset`、FFmpeg（含 libx264）和 ffprobe。示例整段读入短片，长流请改用按访问单元提交的接口。`0-3` 可替换成当前机器允许的任意四个逻辑 CPU。把 `crf` 改为 `28` 可复测初始参数组。
+在仓库根目录用 Bash 执行，准备 Go、`taskset`、FFmpeg（含 libx264）和 ffprobe。示例按 NAL 边界分块读取并即时写出，短片和长文件均可使用。`0-3` 可替换成当前机器允许的任意四个逻辑 CPU。把 `crf` 改为 `28` 可复测初始参数组。
 
 ```bash
 set -euo pipefail
@@ -151,27 +151,56 @@ ffprobe -v error -count_frames -show_entries stream=codec_name,width,height,nb_r
 
 ## v0.3.0 复测 · v0.3.0 re-measurement
 
-**口径与状态**。以下数据为 v0.3.0 开发工作树的实测记录，用于确认优化方向；**最终发布数字以 v0.3.0 发布验收报告为准**。硬件平台不变：x86-64 KVM（Intel Xeon Gold 6240R 逻辑核），FFmpeg 对照为 7.1.6 libx264 veryfast/zerolatency CRF 23.5，四路 1080p30 单进程调库。构建口径：`GOTOOLCHAIN=go1.27.5`（库 `go.mod` 仍为 go1.25.0）、`GOEXPERIMENT=simd`、`GOAMD64=v1`、`CGO_ENABLED=0`、`-pgo=off`、`GOMAXPROCS=4`。
+**口径与状态**。数据为 v0.3.0 发布候选在同一台 x86-64 KVM（Intel Xeon Gold 6240R，32 逻辑 CPU；任务绑定逻辑 CPU 18,19,20,21）上的四轮交替中位数，并列出范围。Go 使用 Go 1.27.5、`GOEXPERIMENT=simd`、`GOAMD64=v1`、`CGO_ENABLED=0`、`GOWORK=off GOPROXY=off`、`-pgo=off`、`GOMAXPROCS=4`；FFmpeg 对照为 7.1.6 单进程单线程 libx264 `veryfast`/`zerolatency`（四路与 720p 用 CRF 23.5，长真实素材按同码率校准到 CRF 27.5）。CPU 为各线程用户态+内核态时间，wall 含启动/读入/排空，内存为采样 `/proc/<pid>/smaps_rollup` 峰值 PSS。四路与长片输出均做独立解码与逐帧 Y-PSNR 复核。
 
-### 四路 1080p30（每路同段 10 秒 testsrc2、300 帧，共用 4 个逻辑 CPU，4 轮取中位）
+### 四路 1080p30（每路同段 10 秒 testsrc2、300 帧，共用 4 个逻辑 CPU，4 轮）
 
 | 方案 | CPU (s) | Wall (s) | Peak PSS (MiB) | Bytes/stream | Y-PSNR (dB) |
 |---|---:|---:|---:|---:|---:|
-| FFmpeg CLI（同前） | 46.58 | 12.15 | 566.1 | 9,939,679 | 47.520 |
-| Go `transcode` v0.2.0（历史基线） | 70.55 | 23.10 | 212.4 | 10,014,925 | 46.757 |
-| Go `transcode` v0.3.0 工作树 | 51.16 | 12.98 | 202.2 | 10,173,757 | 47.170 |
+| FFmpeg 7.1.6 单进程调库 | 42.07（41.39–42.55） | 10.71（10.62–10.88） | 313.1 | 9,939,679 | 47.5196 |
+| Go `transcode` v0.3.0 | 43.11（42.56–44.37） | 10.94（10.77–11.29） | 199.8 | 10,173,757 | 47.1705 |
 
-v0.3.0 相对 v0.2.0 基线：四路 CPU 时间 −27.5%，实际耗时 −43.8%，峰值 PSS −4.8%。与 FFmpeg 单进程调库组（libavformat + libavcodec，44.65 s/13.36 s/320.6 MiB）相比：CPU 时间多 14.6%，实际耗时低 2.9%，峰值 PSS 低 36.9%，输出大 2.36%，亮度 PSNR 低 0.350 dB。CPU 优化涉及 HEVC SAO SIMD、运动补偿、残差与 CABAC 热路径；默认去块与 P 帧量化混合在改善画质的同时带来小幅 CPU 增量，已计入上表（输出 10,173,757 B/47.170 dB 对应新默认参数）。
+Go 相对同轮 FFmpeg：CPU **1.0247×**、wall **1.0215×**、PSS **0.6383×**；输出体积 **+2.35%**、亮度 PSNR **−0.349 dB**。Go 四轮输出逐字节一致，SHA-256 `3ab241dbf1685c7685f64c0834944c1c4498f6d59fae5a80aa6549a530e8ac0d`；FFmpeg 输出 SHA-256 `141409ac792d44a4fe6abf5338b3c03e071bf1ca5228db0028a8a3b5e4b7d797`。两者独立解码均为 H.264 Main、1920×1080、yuv420p、300 帧，I/P 结构一致。相对于 v0.2.0 历史基线（70.55 s CPU / 23.10 s wall / 212.4 MiB），v0.3.0 四路 CPU 降低约 38.9%、wall 降低约 52.6%、PSS 降低约 5.9%；默认去块与 P 帧量化混合的画质收益已包含在上表。
 
-**单路 720p ×300 帧**（同机、`GOMAXPROCS=4`、FFmpeg CRF 23.5）：v0.2.0 基线 5.802 s CPU / 3.436 s wall（Go）；v0.3.0 工作树在新默认参数下输出 4,979,379 B / 45.898 dB（FFmpeg 5,031,982 B / 46.292 dB，−1.05%/−0.395 dB，PSNR 差按验收口径 45.898−46.292 四舍五入）。**1,800 帧真实素材**：v0.3.0 输出 11,015,030 B / 47.336 dB（FFmpeg 同码率点 11,134,756 B / 47.313 dB，−1.08%/+0.023 dB）。三素材输出大小差均在 ±5% 内、Y-PSNR 差均不超过 0.5 dB。
+### 单路 720p（300 帧，4 轮）
 
-**尚未达标与待验收**：四路实际耗时 12.98 秒仍超过 10 秒输入时长，未达到"每路实时"的验收口径；CPU 时间仍高于 FFmpeg 调库组约 14.6%。这些差距与最终达标结论由发布验收报告裁定，本文件不预判。
+| 方案 | CPU (s) | Wall (s) | Peak PSS (MiB) | Bytes | Y-PSNR (dB) |
+|---|---:|---:|---:|---:|---:|
+| FFmpeg 7.1.6 单进程调库 CRF 23.5 | 4.46（4.40–4.54） | 4.49（4.41–4.56） | 69.6 | 5,031,982 | 46.2924 |
+| Go `examples/transcode` v0.3.0 | 4.50（4.34–4.66） | 2.77（2.66–2.85） | 30.5 | 4,979,379 | 45.8976 |
+
+Go 相对 FFmpeg：CPU **1.0072×**、wall **0.6161×**、PSS **0.4386×**；输出体积 **−1.05%**、亮度 PSNR **−0.395 dB**。Go 四轮逐字节一致，SHA-256 `84fbdb689a8139a1434b5d0231cd3db6a707b9c055355a2b5afe6647bcc510ed`；FFmpeg `b754d6aa98212955ec9ae8437615090f0f231c3fe60e1a0be80421e762787903`。两者独立解码均为 H.264 Main、1280×720、300 帧。示例按 NAL 边界流式读写，短样本与历史整段读入输出逐字节一致。
+
+### 单路 1080p30 长片（真实素材；1,800 帧与 18,000 帧，FFmpeg CRF 27.5，4 轮）
+
+真实素材源为 18,000 帧 1080p HEVC 文件（SHA-256 `cc24ce4a0c63f7b4c0f52e5d3091d31ddffe14cedc4adcf3183a044e04558df8`），1,800 帧为其前 1,800 帧样本（SHA-256 `1802cd6a702f5500dacaf8f25f05353d9c682c747b96fc9caf1aae6aa04b6951`）。输入无 AUD，使用 `examples/transcode` 按 NAL 边界流式提交并即时写出，避免整段输入/输出占用内存。
+
+| 长片场次 | 方案 | CPU (s) | Wall (s) | Peak PSS (MiB) | Bytes | Y-PSNR (dB) |
+|---|---|---:|---:|---:|---:|---:|
+| 1,800 帧 | FFmpeg 调库 CRF 27.5 | 50.99（50.20–51.91） | 51.10（50.32–52.25） | 94.6 | 11,110,029 | 47.3165 |
+| 1,800 帧 | Go `examples/transcode` | 49.07（48.31–49.23） | 32.81（32.44–33.11） | 51.5 | 11,015,030 | 47.3364 |
+| 18,000 帧 | FFmpeg 调库 CRF 27.5 | 511.89（509.29–519.57） | 513.76（510.29–525.83） | 95.5 | 111,293,735 | 47.3190 |
+| 18,000 帧 | Go `examples/transcode` | 478.02（455.84–562.31） | 323.40（308.85–373.84） | 85.5 | 110,580,915 | 47.3469 |
+
+1,800 帧：Go/FFmpeg CPU **0.9623×**、wall **0.6420×**、PSS **0.5439×**，体积 **−0.86%**、Y-PSNR **+0.020 dB**。18,000 帧：Go CPU **0.9338×**、wall **0.6295×**、PSS **0.8948×**，体积 **−0.64%**、Y-PSNR **+0.028 dB**。Go 1,800 帧与 18,000 帧四轮输出分别逐字节一致，SHA-256 `0479066ae429625a0e7a1147dfaa51622d8e534d3ab5f70dc064ca1b3420aad7`、`ccb57139f622a14aeabcfd907f68cbe42f51e125900a7315d90869cee2a5abfb`；FFmpeg 分别 `64d66061f9a5d8fa66c92f7ac8c66a5b334566b2a24e47582b4b8913dfa5343f`、`26b0811f815fc888568b0788fa99acdfd7af7e66f888c805aff273d906e6cab7`。输出均独立解码 1,800/18,000 帧、H.264 Main、1920×1080 yuv420p。
+
+### RTSP 1080p30 600 秒（文件源经隔离 ZLM，4 轮交替）
+
+输入为 18,000 帧 1080p30 HEVC 文件（SHA-256 `cc24ce4a0c63f7b4c0f52e5d3091d31ddffe14cedc4adcf3183a044e04558df8`），经隔离 ZLM 容器发布为 RTSP/TCP 流；为覆盖启动相位将文件重复两份（36,000 帧），**源是文件而非真实摄像头**。Go 侧运行主仓 avsvr 真实 Worker（生产默认 SliceCount=4、AsyncEncode=true、DecoderThreads=1、GOP60、300ms 队列，24–30fps 策略 QP20/27 与联合 SAD），从 ZLM 拉流转码后发布到独立 RTSP 接收端并重组写出 Annex-B；FFmpeg 7.1.6 单线程 CLI 从同一 ZLM 源读取并用 libx264 `veryfast`/`zerolatency`/CRF27.5/Main/GOP60 编码。ZLM、发布源和接收端绑定非测量 CPU，转码进程固定 CPU 18,19,20,21；四轮按 Go→FFmpeg / FFmpeg→Go 交替执行。
+
+| 方案 | Wall (s) | CPU (s) | Peak PSS (MiB) | 帧数与独立解码 |
+|---|---:|---:|---:|---|
+| FFmpeg 7.1.6 单线程 CLI | 600.28（600.26–600.36） | 614.32（614.00–616.84） | 158.5（158.4–160.5） | 4×18,000 帧，H.264 Main，全轮无错误 |
+| avsvr 真实 Worker（Go v0.3.0） | 603.12（602.09–604.68） | 604.93（594.20–620.23） | 126.1（122.1–138.2） | 4×18,000 帧，H.264 Main，全轮无错误 |
+
+Go 相对 FFmpeg：CPU 中位 **0.9847×**（≤1.05）、PSS 中位 **0.7953×**（≤1.00）；Go wall 中位 603.12 秒 ≤ 源时长 600 秒×1.05=630 秒（为源时长的 1.0052×）。八轮独立 `ffprobe` 均确认 H.264 Main、1920×1080、yuv420p、18,000 帧，全量解码退出码 0。Go 输出体积 110,486,051–110,607,156 B（中位 110,579,393），FFmpeg 114,763,020–115,017,293 B（中位 114,763,020），中位差 −3.64%；实时接入点随启动相位落在不同随机访问帧，逐轮输出内容偏移不同，因此 RTSP 行按合同验收帧数与独立解码，不要求跨轮逐字节一致。证据在优化工作树 `reports/rtsp179/` 与 `reports/final-report.md`。
 
 ### v0.3.0 码流兼容性、开关与回滚
 
 - **默认码流变化**。升级到 v0.3.0 后，相同 `Options` 的输出与 v0.2.0 不同：所有速度档默认启用修复时序后的 H.264 环路去块（`Options.Deblock bool` 改名 `DisableDeblock bool`）；CABAC 且 `QPInter>QP` 时每 4 个 P 帧首帧用 `QPInter-1`（`DisablePFrameQPMix: true` 关闭）。
 - **逐字节回滚**。需要复现 v0.2.0 码流时置 `DisableDeblock: true` 与 `DisablePFrameQPMix: true`。直接调用 `h264enc` 的 `RunParam.Deblock` 原有 bool 语义不变。
-- **画质依据**。新默认值在三素材上的大小差与 PSNR 差见上表与 [README](README.md#v030-默认行为变化与兼容性)；与 FFmpeg 的差值全部收在 ±5% / 0.5 dB 内。
+- **画质依据**。新默认值在三类素材上的大小差与 PSNR 差见上表与 [README](README.md#v030-默认行为变化与兼容性)；与 FFmpeg 的差值全部收在 ±5% / 0.5 dB 内。
+- **安全边界**。v0.3.0 同时包含 H.264 CAVLC/畸形 SPS 解码边界防护（短系数缓冲与非法画面尺寸返回错误而非越界/除零/OOM）。
 
 ### 复现
 
@@ -185,11 +214,11 @@ GOWORK=off GOEXPERIMENT=simd GOAMD64=v1 CGO_ENABLED=0 \
 # 常规验证（库 go.mod 仍为 go1.25.0；基准标称工具链 GOTOOLCHAIN=go1.27.5）
 CGO_ENABLED=0 go test -p 4 ./h264/... ./h265/... -count=1
 CGO_ENABLED=0 go vet ./h264/... ./h265/...
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+CGO_ENABLED=0 GOEXPERIMENT=nosimd GOOS=linux GOARCH=arm64 go build ./...
 CGO_ENABLED=0 go test -tags noasm -p 4 ./h264/... ./h265/... -count=1
 ```
 
-单路 720p 的复现命令与上一节「本地复现 · Reproduce on Linux」相同（命令不变，输出以当前构建为准）。`-tags noasm` 可复测标量回退。CPU/wall 用 `wait4` 读取 `ru_utime+ru_stime`，PSS 每 50 ms 采样 `/proc/<pid>/smaps_rollup`。
+单路 720p 与长片的复现命令与「本地复现 · Reproduce on Linux」相同（示例已改为按 NAL 边界流式读写，输出逐字节不变）。`-tags noasm` 可复测标量回退。CPU/wall 用 `wait4` 读取 `ru_utime+ru_stime`，PSS 每 20 ms 采样 `/proc/<pid>/smaps_rollup`。
 
 ## 4. VA-API 硬件转码实测 · v0.3.0
 
