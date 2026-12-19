@@ -44,6 +44,9 @@ func hpelLpf(buf []uint8, off, s int) int {
 // 对角 1/4 像素)。buf 为参考 plane 完整缓冲,off 为窗口基准点偏移,调用方须
 // 保证 off ≥ 2*srcStride+2。对应 C hpel_lpf_diag(行 6535-6572)。
 func hpelLpfDiag(buf []uint8, off, srcStride int, dst []uint8, w, h int) {
+	if w == 16 && hpelDiagBlock(buf, off, srcStride, dst, h) {
+		return
+	}
 	// 中间面尺寸 (h+5)×w,按 MB 上限 21×16 分配
 	var scratch [21 * 16]int16
 	for y := 0; y < h+5; y++ {
@@ -101,6 +104,9 @@ func hpelLpfDiag(buf []uint8, off, srcStride int, dst []uint8, w, h int) {
 // buf 为参考 plane 完整缓冲,off 为行起点偏移,调用方须保证 off ≥ 2。
 // 对应 C hpel_lpf_hor(行 6574-6584)。
 func hpelLpfHor(buf []uint8, off, srcStride int, dst []uint8, w, h int) {
+	if w == 16 && hpelHorBlock(buf, off, srcStride, dst, h) {
+		return
+	}
 	for y := 0; y < h; y++ {
 		// 行窗口 [row-2, row+w+2) 一次切片,内层直接索引无边界检查;
 		// 六抽头取 x-2..x+3(相对窗口 0..w+4),数值与逐像素 hpelLpf 一致
@@ -132,6 +138,9 @@ func hpelLpfHor(buf []uint8, off, srcStride int, dst []uint8, w, h int) {
 // buf 为参考 plane 完整缓冲,off 为块首偏移,调用方须保证 off ≥ 2*srcStride。
 // 对应 C hpel_lpf_ver(行 6586-6596)。
 func hpelLpfVer(buf []uint8, off, srcStride int, dst []uint8, w, h int) {
+	if w == 16 && hpelVerBlock(buf, off, srcStride, dst, h) {
+		return
+	}
 	// 与水平版同理:x 方向窗口 [off-2*stride, off+(h+3)*stride+w) 一次切片;
 	// 每像素取 buf[r0], buf[r1]..buf[r5](行距 srcStride),数值与逐像素一致
 	w0 := off - 2*srcStride
