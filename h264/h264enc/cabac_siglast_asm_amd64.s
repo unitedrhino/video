@@ -1,5 +1,8 @@
 //go:build amd64 && !noasm
 
+// 实现要点：状态索引用 LEA 合并平移，状态更新直接写字节；MPS/LPS 选择
+// 改为掩码算术（无分支，避免约四成不匹配导致的预测失败）；rng≥256 时
+// 跳过重归一化查表与输出检查（进入每个 bin 前 queue<0）。
 #include "textflag.h"
 
 // func writeSigLastBatchedAsm(io *sigLastAsmIO)
@@ -30,29 +33,27 @@ sigloop:
 	TESTQ $1, DI
 	JZ zero_pos
 	MOVBLZX (R9), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
+	LEAL (SI)(DX*4), R10
 	MOVL (R11)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JNZ nz_sig1_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP nz_sig1_st
-nz_sig1_mps:
-nz_sig1_st:
 	SHRQ $16, R10
 	MOVB R10, (R9)
+	ANDL $1, DX
+	XORL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE nz_sig1_done
-	MOVQ BX, SI
-	ANDL $511, SI
+	MOVL BX, SI
 	MOVL (R12)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
@@ -71,8 +72,7 @@ nz_sig1_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE nz_sig1_emit
 	INCQ 8(SP)
@@ -101,29 +101,26 @@ nz_sig1_noout:
 nz_sig1_done:
 	INCQ R9
 	MOVBLZX (R15), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
+	LEAL (SI)(DX*4), R10
 	MOVL (R11)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JZ nz_last0_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP nz_last0_st
-nz_last0_mps:
-nz_last0_st:
 	SHRQ $8, R10
 	MOVB R10, (R15)
+	ANDL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE nz_last0_done
-	MOVQ BX, SI
-	ANDL $511, SI
+	MOVL BX, SI
 	MOVL (R12)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
@@ -142,8 +139,7 @@ nz_last0_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE nz_last0_emit
 	INCQ 8(SP)
@@ -176,29 +172,26 @@ nz_last0_done:
 
 zero_pos:
 	MOVBLZX (R9), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
+	LEAL (SI)(DX*4), R10
 	MOVL (R11)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JZ z_sig0_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP z_sig0_st
-z_sig0_mps:
-z_sig0_st:
 	SHRQ $8, R10
 	MOVB R10, (R9)
+	ANDL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE z_sig0_done
-	MOVQ BX, SI
-	ANDL $511, SI
+	MOVL BX, SI
 	MOVL (R12)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
@@ -217,8 +210,7 @@ z_sig0_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE z_sig0_emit
 	INCQ 8(SP)
@@ -254,29 +246,27 @@ tail:
 	TESTQ $1, DI
 	JZ tail_sig0
 	MOVBLZX (R9), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
+	LEAL (SI)(DX*4), R10
 	MOVL (R11)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JNZ tsig1_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP tsig1_st
-tsig1_mps:
-tsig1_st:
 	SHRQ $16, R10
 	MOVB R10, (R9)
+	ANDL $1, DX
+	XORL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE tsig1_done
-	MOVQ BX, SI
-	ANDL $511, SI
+	MOVL BX, SI
 	MOVL (R12)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
@@ -295,8 +285,7 @@ tsig1_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE tsig1_emit
 	INCQ 8(SP)
@@ -326,29 +315,26 @@ tsig1_done:
 	JMP tail_last
 tail_sig0:
 	MOVBLZX (R9), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
+	LEAL (SI)(DX*4), R10
 	MOVL (R11)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JZ tsig0_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP tsig0_st
-tsig0_mps:
-tsig0_st:
 	SHRQ $8, R10
 	MOVB R10, (R9)
+	ANDL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE tsig0_done
-	MOVQ BX, SI
-	ANDL $511, SI
+	MOVL BX, SI
 	MOVL (R12)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
@@ -367,8 +353,7 @@ tsig0_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE tsig0_emit
 	INCQ 8(SP)
@@ -403,29 +388,27 @@ tail_last:
 	CMPQ SI, DX
 	JGE tail_infer
 	MOVBLZX (R15), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
+	LEAL (SI)(DX*4), R10
 	MOVL (R11)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JNZ tlast1_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP tlast1_st
-tlast1_mps:
-tlast1_st:
 	SHRQ $16, R10
 	MOVB R10, (R15)
+	ANDL $1, DX
+	XORL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE tlast1_done
-	MOVQ BX, SI
-	ANDL $511, SI
+	MOVL BX, SI
 	MOVL (R12)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
@@ -444,8 +427,7 @@ tlast1_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE tlast1_emit
 	INCQ 8(SP)
@@ -477,29 +459,26 @@ tail_infer:
 	TESTQ $1, DI
 	JZ finish
 	MOVBLZX (R15), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
+	LEAL (SI)(DX*4), R10
 	MOVL (R11)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JZ tlast0_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP tlast0_st
-tlast0_mps:
-tlast0_st:
 	SHRQ $8, R10
 	MOVB R10, (R15)
+	ANDL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE tlast0_done
-	MOVQ BX, SI
-	ANDL $511, SI
+	MOVL BX, SI
 	MOVL (R12)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
@@ -518,8 +497,7 @@ tlast0_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE tlast0_emit
 	INCQ 8(SP)

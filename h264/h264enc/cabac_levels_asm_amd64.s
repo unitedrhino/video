@@ -1,12 +1,12 @@
 //go:build amd64 && !noasm
 
-// 文件说明：writeLevelsBatched 的手写 amd64 汇编实现。与 Go 版逐 bin
-// 等价：上下文状态按 node 表选择，level UEGk 旁路批量写出，字节输出含
-// carry 回写、0xFF 挂起与追加；缓冲由 Go 包装预扩容。
+// 实现要点：状态索引用 LEA 合并平移，状态更新直接写字节；MPS/LPS 选择
+// 改为掩码算术（无分支，避免约四成不匹配导致的预测失败）；rng≥256 时
+// 跳过重归一化查表与输出检查（进入每个 bin 前 queue<0）。
 #include "textflag.h"
 
 // func writeLevelsBatchedAsm(io *levelsAsmIO)
-TEXT ·writeLevelsBatchedAsm(SB), NOSPLIT, $64-8
+TEXT ·writeLevelsBatchedAsm(SB), NOSPLIT, $96-8
 	MOVQ io+0(FP), R10
 	MOVQ 0(R10), R15          // state base
 	MOVQ 8(R10), R8           // buf base
@@ -19,16 +19,19 @@ TEXT ·writeLevelsBatchedAsm(SB), NOSPLIT, $64-8
 	MOVQ 48(R10), R11
 	MOVQ R11, 8(SP)           // outstanding
 	MOVQ 56(R10), SI          // coeffs base
-	MOVQ SI, R14              // start pointer
+	MOVQ SI, 64(SP)           // coeffs start
 	MOVQ 64(R10), R9          // coeffLen
 	DECQ R9
 	SHLQ $1, R9
 	ADDQ SI, R9               // last coeff pointer
 	MOVQ 72(R10), R11         // levelBase
+	MOVQ R11, 72(SP)
 	XORQ DI, DI               // node = 0
+	LEAQ ·cabacDecisionRowFlat(SB), R14
+	LEAQ ·cabacRenormPack(SB), R11
 
 levels_loop:
-	CMPQ R9, R14
+	CMPQ R9, 64(SP)
 	JLT finish
 	MOVWQSX (R9), DX
 	MOVQ DX, 24(SP)           // coeff(int64)
@@ -39,38 +42,34 @@ levels_loop:
 	MOVQ DX, 16(SP)           // value
 	LEAQ ·absLevel1Tab(SB), R10
 	MOVQ (R10)(DI*8), R10
-	ADDQ R11, R10
+	ADDQ 72(SP), R10
 	ADDQ R15, R10
 	MOVQ R10, R12             // ctx0 pointer
 	CMPQ DX, $1
 	JLE value_one
 	MOVBLZX (R12), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
-	LEAQ ·cabacDecisionRowFlat(SB), SI
-	MOVL (SI)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	LEAL (SI)(DX*4), R10
+	MOVL (R14)(R10*4), R10
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JNZ gt1_first_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP gt1_first_st
-gt1_first_mps:
-gt1_first_st:
 	SHRQ $16, R10
 	MOVB R10, (R12)
+	ANDL $1, DX
+	XORL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE gt1_first_done
-	MOVQ BX, SI
-	ANDL $511, SI
-	LEAQ ·cabacRenormPack(SB), R10
-	MOVL (R10)(SI*4), R10
+	MOVL BX, SI
+	MOVL (R11)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
 	SHRQ $3, R10
@@ -88,8 +87,7 @@ gt1_first_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE gt1_first_out_emit
 	INCQ 8(SP)
@@ -119,7 +117,7 @@ gt1_first_out_done:
 gt1_first_done:
 	LEAQ ·absLevelGT1Tab(SB), R10
 	MOVQ (R10)(DI*8), R10
-	ADDQ R11, R10
+	ADDQ 72(SP), R10
 	ADDQ R15, R10
 	MOVQ R10, R12             // ctx1 pointer
 	MOVQ 16(SP), R10
@@ -134,32 +132,28 @@ gt1_unary_loop:
 	TESTQ R10, R10
 	JLE gt1_unary_loop_end
 	MOVBLZX (R12), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
-	LEAQ ·cabacDecisionRowFlat(SB), SI
-	MOVL (SI)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	LEAL (SI)(DX*4), R10
+	MOVL (R14)(R10*4), R10
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JNZ gt1_unary_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP gt1_unary_st
-gt1_unary_mps:
-gt1_unary_st:
 	SHRQ $16, R10
 	MOVB R10, (R12)
+	ANDL $1, DX
+	XORL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE gt1_unary_done
-	MOVQ BX, SI
-	ANDL $511, SI
-	LEAQ ·cabacRenormPack(SB), R10
-	MOVL (R10)(SI*4), R10
+	MOVL BX, SI
+	MOVL (R11)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
 	SHRQ $3, R10
@@ -177,8 +171,7 @@ gt1_unary_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE gt1_unary_out_emit
 	INCQ 8(SP)
@@ -213,32 +206,27 @@ gt1_unary_loop_end:
 	CMPQ R10, $15
 	JGE gt1_bypass
 	MOVBLZX (R12), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
-	LEAQ ·cabacDecisionRowFlat(SB), SI
-	MOVL (SI)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	LEAL (SI)(DX*4), R10
+	MOVL (R14)(R10*4), R10
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JZ gt1_term_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP gt1_term_st
-gt1_term_mps:
-gt1_term_st:
 	SHRQ $8, R10
 	MOVB R10, (R12)
+	ANDL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE gt1_term_done
-	MOVQ BX, SI
-	ANDL $511, SI
-	LEAQ ·cabacRenormPack(SB), R10
-	MOVL (R10)(SI*4), R10
+	MOVL BX, SI
+	MOVL (R11)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
 	SHRQ $3, R10
@@ -256,8 +244,7 @@ gt1_term_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE gt1_term_out_emit
 	INCQ 8(SP)
@@ -339,8 +326,7 @@ bypass_emit:
 	ANDQ R12, AX
 	SUBQ $8, R10
 	MOVQ R10, R13             // queue = q - 8
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE bypass_out_emit
 	INCQ 8(SP)
@@ -375,32 +361,27 @@ bypass_done:
 	JMP gt1_node
 value_one:
 	MOVBLZX (R12), DX
-	MOVQ BX, SI
-	SHRQ $6, SI
+	MOVL BX, SI
+	SHRL $6, SI
 	ANDL $3, SI
-	MOVL DX, R10
-	SHLL $2, R10
-	ORL SI, R10
-	LEAQ ·cabacDecisionRowFlat(SB), SI
-	MOVL (SI)(R10*4), R10
-	MOVL R10, SI
-	ANDL $0xff, SI
+	LEAL (SI)(DX*4), R10
+	MOVL (R14)(R10*4), R10
+	MOVBLZX R10, SI
 	SUBQ SI, BX
-	TESTQ $1, DX
-	JZ v1_dec_mps
-	ADDQ BX, AX
-	MOVQ SI, BX
-	JMP v1_dec_st
-v1_dec_mps:
-v1_dec_st:
 	SHRQ $8, R10
 	MOVB R10, (R12)
+	ANDL $1, DX
+	NEGQ DX
+	MOVQ BX, R10
+	ANDQ DX, R10
+	ADDQ R10, AX
+	SUBQ BX, SI
+	ANDQ DX, SI
+	ADDQ SI, BX
 	CMPQ BX, $256
 	JGE v1_dec_done
-	MOVQ BX, SI
-	ANDL $511, SI
-	LEAQ ·cabacRenormPack(SB), R10
-	MOVL (R10)(SI*4), R10
+	MOVL BX, SI
+	MOVL (R11)(SI*4), R10
 	MOVQ R10, CX
 	ANDL $7, CX
 	SHRQ $3, R10
@@ -418,8 +399,7 @@ v1_dec_st:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE v1_dec_out_emit
 	INCQ 8(SP)
@@ -472,8 +452,7 @@ sign_pos:
 	MOVQ (R10)(CX*8), R10
 	ANDQ R10, AX
 	SUBQ $8, R13
-	MOVQ SI, DX
-	ANDL $0xff, DX
+	MOVBLZX SI, DX
 	CMPQ DX, $0xff
 	JNE sign_out_emit
 	INCQ 8(SP)
