@@ -139,10 +139,10 @@ func (c *cabacEncoder) encodeDecision(ctx int, bit bool) {
 	low := c.low
 	// bin 与 MPS 不同取 LPS 子区间;转移列按 bin 值选择,与原
 	// cabacTransition[st][b] 语义逐位一致(表列已按 mps 位交换)。
-	if b != uint32(st&1) {
-		low += rng
-		rng = lps
-	}
+	// 用掩码选择代替分支，消除熵编码随机 bit 导致的分支预测失败。
+	lpsMask := -int(b ^ uint32(st&1))
+	low += rng & lpsMask
+	rng += (lps - rng) & lpsMask
 	// 局部量完成状态与区间更新，只在结束时一次写回，避免 struct 字段
 	// 因慢路径 inlined 存储而被编译器反复溢出/重载。
 	*sp = uint8(row >> (8 + 8*b))

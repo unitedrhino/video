@@ -420,10 +420,9 @@ gt1_node:
 sign_part:
 	SHLQ $1, AX
 	MOVQ 24(SP), DX
-	TESTQ DX, DX
-	JNS sign_pos
-	ADDQ BX, AX
-sign_pos:
+	SARQ $63, DX              // 负数掩码全 1，符号旁路位无分支加 rng
+	ANDQ BX, DX
+	ADDQ DX, AX
 	ADDQ $1, R13              // queue++
 	CMPQ R13, $0
 	JL sign_done
