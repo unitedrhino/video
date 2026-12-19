@@ -178,6 +178,9 @@ func differentMotion(p, q *mvInfo, pPoc, qPoc [2]int32) bool {
 // sliceAt is the slice header governing a coding tree block. The filtering
 // parameters of 7.4.7.1 are per slice.
 func (d *ctuDecoder) sliceAt(x, y int) *sliceHeader {
+	if len(d.slices) == 1 {
+		return d.slices[0]
+	}
 	rs := (y>>d.s.ctbLog2SizeY)*int(d.s.picWidthInCtbs) + x>>d.s.ctbLog2SizeY
 	if rs < 0 || rs >= len(d.ctbSlice) || int(d.ctbSlice[rs]) >= len(d.slices) {
 		return d.sh

@@ -12,6 +12,8 @@ func averageIntegerPredictionRowsSIMD(dst, a, b []uint8, ds, as, bs, w, h int) b
 	}
 	if hasAVX2 && w == 32 {
 		averageIntegerPredictionRows32AVX2(&dst[0], &a[0], &b[0], ds, as, bs, h)
+	} else if hasAVX2 && w == 64 {
+		averageIntegerPredictionRows64AVX2(&dst[0], &a[0], &b[0], ds, as, bs, h)
 	} else {
 		averageIntegerPredictionRowsSSE2(&dst[0], &a[0], &b[0], ds, as, bs, w, h)
 	}
@@ -27,3 +29,8 @@ func averageIntegerPredictionRowsSSE2(dst, a, b *uint8, ds, as, bs, w, h int)
 //
 //go:noescape
 func averageIntegerPredictionRows32AVX2(dst, a, b *uint8, ds, as, bs, h int)
+
+// averageIntegerPredictionRows64AVX2 对宽64像素、独立行距的两块作带舍入平均。
+//
+//go:noescape
+func averageIntegerPredictionRows64AVX2(dst, a, b *uint8, ds, as, bs, h int)

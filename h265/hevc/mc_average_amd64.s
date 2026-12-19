@@ -186,3 +186,27 @@ avgtail:
 avgdone:
     VZEROUPPER
     RET
+
+// 宽64以两个256位向量读写每行，顺序与SSE2一致。
+TEXT ·averageIntegerPredictionRows64AVX2(SB), NOSPLIT, $0-56
+    MOVQ dst+0(FP), DI
+    MOVQ a+8(FP), SI
+    MOVQ b+16(FP), BX
+    MOVQ ds+24(FP), DX
+    MOVQ as+32(FP), R8
+    MOVQ bs+40(FP), R9
+    MOVQ h+48(FP), R11
+avg64_loop:
+    VMOVDQU (SI), Y0
+    VPAVGB (BX), Y0, Y0
+    VMOVDQU Y0, (DI)
+    VMOVDQU 32(SI), Y0
+    VPAVGB 32(BX), Y0, Y0
+    VMOVDQU Y0, 32(DI)
+    ADDQ DX, DI
+    ADDQ R8, SI
+    ADDQ R9, BX
+    DECQ R11
+    JNZ avg64_loop
+    VZEROUPPER
+    RET
