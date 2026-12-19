@@ -43,6 +43,10 @@ TEXT ·sadBlockH16Asm(SB), NOSPLIT, $0-48
 	MOVQ b+16(FP), DI
 	MOVQ bStride+24(FP), CX
 	MOVQ h+32(FP), R9
+	MOVQ DX, R8
+	ADDQ DX, R8                       // 双行步距
+	MOVQ CX, R11
+	ADDQ CX, R11
 	PXOR X0, X0                       // 偶数行累加器(双 lane)
 	PXOR X7, X7                       // 奇数行累加器(双 lane)
 	CMPQ R9, $2
@@ -51,17 +55,13 @@ TEXT ·sadBlockH16Asm(SB), NOSPLIT, $0-48
 	SHRQ $1, R10                      // 完整双行组数
 sad16_pair:
 	MOVOU (SI), X1
-	MOVOU (DI), X2
-	PSADBW X2, X1
+	VPSADBW (DI), X1, X1              // VEX 源内存无需对齐
 	PADDQ X1, X0
 	MOVOU (SI)(DX*1), X3
-	MOVOU (DI)(CX*1), X4
-	PSADBW X4, X3
+	VPSADBW (DI)(CX*1), X3, X3
 	PADDQ X3, X7
-	ADDQ DX, SI
-	ADDQ DX, SI
-	ADDQ CX, DI
-	ADDQ CX, DI
+	ADDQ R8, SI
+	ADDQ R11, DI
 	DECQ R10
 	JNZ sad16_pair
 	PADDQ X7, X0
@@ -69,8 +69,7 @@ sad16_pair:
 	JZ sad16_done
 sad16_tail:
 	MOVOU (SI), X1
-	MOVOU (DI), X2
-	PSADBW X2, X1
+	VPSADBW (DI), X1, X1
 	PADDQ X1, X0
 sad16_done:
 	MOVQ X0, AX
@@ -88,16 +87,38 @@ TEXT ·sadBlock8Asm(SB), NOSPLIT, $0-48
 	MOVQ b+16(FP), DI
 	MOVQ bStride+24(FP), CX
 	MOVQ h+32(FP), R9
+	MOVQ DX, R8
+	ADDQ DX, R8
+	MOVQ CX, R11
+	ADDQ CX, R11
 	PXOR X0, X0
-sad8_loop:
+	PXOR X7, X7
+	CMPQ R9, $2
+	JB sad8_single
+	MOVQ R9, R10
+	SHRQ $1, R10
+sad8_pair:
 	MOVQ (SI), X1
 	MOVQ (DI), X2
 	PSADBW X2, X1
 	PADDQ X1, X0
-	ADDQ DX, SI
-	ADDQ CX, DI
-	DECQ R9
-	JNZ sad8_loop
+	MOVQ (SI)(DX*1), X3
+	MOVQ (DI)(CX*1), X4
+	PSADBW X4, X3
+	PADDQ X3, X7
+	ADDQ R8, SI
+	ADDQ R11, DI
+	DECQ R10
+	JNZ sad8_pair
+	PADDQ X7, X0
+	ANDQ $1, R9
+	JZ sad8_done
+sad8_single:
+	MOVQ (SI), X1
+	MOVQ (DI), X2
+	PSADBW X2, X1
+	PADDQ X1, X0
+sad8_done:
 	MOVQ X0, ret+40(FP)
 	RET
 
