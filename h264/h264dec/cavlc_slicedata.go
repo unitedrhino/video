@@ -614,7 +614,12 @@ func H264bsdDecodeResidualBlockCavlc(pStrmData *StrmDataT, coeffLevel []i32, nc 
 	// ASSERT(maxNumCoeff == 4 || maxNumCoeff == 15 || maxNumCoeff == 16)/
 	// ASSERT(VLC_NOT_FOUND != END_OF_STREAM) 调试检查已删除)
 
-	// 假定调用方已把 coeffLevel 清零
+	// 假定调用方已把 coeffLevel 清零;长度不足 maxNumCoeff 的缓冲按非法入参
+	// 拒绝(仓内调用固定传 16 级冲存的块切片,此守卫兜底外部直接调用,防止
+	// 组合阶段按位流写入 coeffLevel[>len-1] 越界)
+	if u32(len(coeffLevel)) < maxNumCoeff {
+		return HANTRO_NOK
+	}
 
 	// BUFFER_INIT 宏展开(C: 325-329 行)
 	bufferBits = 32

@@ -15,6 +15,11 @@ package h264dec
 // 或图像尺寸超出该级别支持上限(C: h264bsd_seq_param_set.c 52 行匿名枚举)。
 const INVALID_DPB_SIZE = 0x7FFFFFFF
 
+// MAX_PIC_SIZE_IN_MBS 单幅画面宏块总数上限,取 H.264 支持的最大画面尺寸
+// (级别 5.1 的 36864 个宏块,对应 4096x2304)。用于 SPS 宽高解析后的钳制,
+// 防止 Exp-Golomb 码号回绕或乘积超出时在 DPB 计算与参数集激活分配阶段崩溃。
+const MAX_PIC_SIZE_IN_MBS = 36864
+
 // 以下三个常量为 vui.c 模块私有宏(C: h264bsd_vui.c 51-53 行)。
 const MAX_DPB_SIZE = 16 // DPB 容量上限(帧)
 const MAX_BR = 240000   // 级别 5.1 的 MaxBR(CPB 比特率上限基数)
@@ -264,6 +269,23 @@ func H264bsdDecodeSeqParamSet(pStrmData *StrmDataT, pSeqParamSet *SeqParamSetT) 
 
 	// 校验图像尺寸与 levelIdc 匹配
 	// (C 的两条 DEBUG 警告打印已删除;级别不支持或超尺寸时回退 numRefFrames)
+	//
+	// Exp-Golomb 无符号域理论上限远超 u32 容纳的宏块数,这里对回绕与超大值做
+	// 统一钳制,上限取 H.264 支持的最大画面 36864 个宏块(级别 5.1,4096x2304):
+	//   - picWidthInMbs/picHeightInMbs 为码号 0xFFFFFFFF 时加 1 回绕为 0,乘积
+	//     为 0,GetDpbSize 的 384*picSizeInMbs 除法会触发整数除零 panic;
+	//   - 宽高接近 2^28 时乘积不回绕(如 0x0FFFFFFF x 15),但任何级别都放不下,
+	//     原实现仅在 GetDpbSize 里静默降级 DPB,参数集激活时会按该乘积
+	//     make([]MbStorageT, ...) 直接 out of memory 崩溃。
+	// 超出范围的 SPS 按非法信息处理,与宽度 0 的处置一致(C 对应路径本就拒绝)。
+	// C: h264bsd_seq_param_set.c h264bsdDecodeSeqParamSet(Go 移植新增防线)
+	if pSeqParamSet.PicWidthInMbs == 0 || pSeqParamSet.PicHeightInMbs == 0 ||
+		pSeqParamSet.PicWidthInMbs > MAX_PIC_SIZE_IN_MBS ||
+		pSeqParamSet.PicHeightInMbs > MAX_PIC_SIZE_IN_MBS ||
+		pSeqParamSet.PicWidthInMbs*pSeqParamSet.PicHeightInMbs > MAX_PIC_SIZE_IN_MBS {
+		return HANTRO_NOK
+	}
+
 	tmp = pSeqParamSet.PicWidthInMbs * pSeqParamSet.PicHeightInMbs
 	value = GetDpbSize(tmp, pSeqParamSet.LevelIdc)
 	if value == INVALID_DPB_SIZE || pSeqParamSet.NumRefFrames > value {
@@ -315,10 +337,11 @@ func H264bsdDecodeSeqParamSet(pStrmData *StrmDataT, pSeqParamSet *SeqParamSetT) 
 // 容量由该级别的 MaxDPB(Annex A 表 A-1)与图像大小共同决定,并上限 16 帧,
 // 返回二者中的较小值。levelIdc 非法或 picSizeInMbs 超出该级别支持上限时返回
 // INVALID_DPB_SIZE。
-// 注:picSizeInMbs 为 0 时 Go 整数除零 panic,对应 C 的未定义行为;实际调用
-// 路径中宽高均 ≥ 1,不会触发。
+// 注:picSizeInMbs 为 0 时除法会整数除零 panic,防御性返回
+// INVALID_DPB_SIZE(调用方已按 MAX_PIC_SIZE_IN_MBS 拒绝 0 尺寸;此守卫兜底
+// 直接调用,对应 C 的未定义行为)。
 //
-// 参数 picSizeInMbs 图像宏块总数;参数 levelIdc 级别 ID。
+// 参数 picSizeInMbs 图像宏块总数(须为正);参数 levelIdc 级别 ID。
 // 返回 DPB 容量(帧),或 INVALID_DPB_SIZE。
 //
 // C: h264bsd_seq_param_set.c 384 行 GetDpbSize
@@ -327,6 +350,11 @@ func GetDpbSize(picSizeInMbs u32, levelIdc u32) u32 {
 	// C: u32 tmp; u32 maxPicSizeInMbs;
 	var tmp u32
 	var maxPicSizeInMbs u32
+
+	// picSizeInMbs 为 0 会使下方除法整数除零 panic
+	if picSizeInMbs == 0 {
+		return INVALID_DPB_SIZE
+	}
 
 	// tmp 表示该级别 DPB 的字节数,按 1024 * MaxDPB 计算(Annex A 表 A-1)
 	switch levelIdc {
