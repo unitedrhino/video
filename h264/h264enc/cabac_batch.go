@@ -11,7 +11,7 @@ import (
 // 状态数组仍逐 bin 读写，因为上下文状态由后续 bin 立即读取。
 
 // writeSigLastBatched 是 cabacWriteSigLast 的局部状态批处理版。
-func (c *cabacEncoder) writeSigLastBatched(sigMask uint16, last, count, sigBase, lastBase int) {
+func (c *cabacEncoder) writeSigLastBatchedLegacy(sigMask uint16, last, count, sigBase, lastBase int) {
 	end := last
 	if end > count-2 {
 		end = count - 2
@@ -274,7 +274,7 @@ func (c *cabacEncoder) writeSigLastBatched(sigMask uint16, last, count, sigBase,
 }
 
 // writeLevelsBatched 是 cabacWriteLevels 的局部状态批处理版。
-func (c *cabacEncoder) writeLevelsBatched(coeffs []int16, levelBase int) {
+func (c *cabacEncoder) writeLevelsBatchedLegacy(coeffs []int16, levelBase int) {
 	low, rng, queue, outstanding := c.low, c.rng, c.queue, c.outstanding
 	buf := c.buf
 	node := 0
