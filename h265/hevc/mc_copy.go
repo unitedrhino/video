@@ -39,12 +39,22 @@ func (d *ctuDecoder) tryCopyIntegerPrediction(x, y, w, h int, m *mvInfo) bool {
 		sw, sh := d.s.subWidthC, d.s.subHeightC
 		cw, ch = w/sw, h/sh
 		if cw > 0 && ch > 0 {
-			mvx, mvy := int(mv.x)*2/sw, int(mv.y)*2/sh
-			if (mvx|mvy)&7 != 0 {
-				return false
+			// 4:2:0 为绝对主流，色度位移与坐标折算直接移位，避免每 PU
+			// 多次整数除法；其它子采样组合保留原除法语义。
+			if sw == 2 && sh == 2 && x >= 0 && y >= 0 {
+				if (mv.x|mv.y)&7 != 0 {
+					return false
+				}
+				cx, cy = x>>1, y>>1
+				scx, scy = cx+int(mv.x>>3), cy+int(mv.y>>3)
+			} else {
+				mvx, mvy := int(mv.x)*2/sw, int(mv.y)*2/sh
+				if (mvx|mvy)&7 != 0 {
+					return false
+				}
+				cx, cy = x/sw, y/sh
+				scx, scy = cx+(mvx>>3), cy+(mvy>>3)
 			}
-			cx, cy = x/sw, y/sh
-			scx, scy = cx+(mvx>>3), cy+(mvy>>3)
 			if scx < 0 || scy < 0 || scx+cw > ref.WidthC || scy+ch > ref.HeightC {
 				return false
 			}

@@ -1091,11 +1091,16 @@ func addResidualGo[P pixel](plane []P, stride, x, y, n, shift int, coef []int32,
 
 func gatherRef[P pixel](d *ctuDecoder, plane []P, stride, x, y, n, cIdx int) {
 	sw, sh := 1, 1
+	w, h := d.pic.Width, d.pic.Height
 	if cIdx > 0 {
 		sw, sh = d.s.subWidthC, d.s.subHeightC
+		// 4:2:0 占绝大多数，用移位替代每个参考块两次除法；其余格式保留除法。
+		if sw == 2 && sh == 2 {
+			w, h = d.pic.Width>>1, d.pic.Height>>1
+		} else {
+			w, h = d.pic.Width/sw, d.pic.Height/sh
+		}
 	}
-
-	w, h := d.pic.Width/sw, d.pic.Height/sh
 
 	d.ref.n = n
 
