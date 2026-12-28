@@ -174,7 +174,8 @@ func encodeYCbCr(src *image.YCbCr, opts Options) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// frameToYCbCr 把底层解码帧的平面复制为紧凑 YCbCr 图像，避免引用复用的解码缓冲。
+// frameToYCbCr 把底层解码帧包装为 YCbCr 图像；编码在下一轮 Decode/Flush 之前同步完成，
+// 因此无需复制像素，减少每帧分配与拷贝。
 func frameToYCbCr(frame *avcdecoder.Frame) (*image.YCbCr, error) {
 	if frame == nil || frame.Width <= 0 || frame.Height <= 0 {
 		return nil, ErrInvalid
@@ -189,22 +190,12 @@ func frameToYCbCr(frame *avcdecoder.Frame) (*image.YCbCr, error) {
 		len(frame.Cr) < (cheight-1)*frame.StrideC+cwidth {
 		return nil, ErrInvalid
 	}
-	y := make([]byte, width*height)
-	for row := 0; row < height; row++ {
-		copy(y[row*width:(row+1)*width], frame.Y[row*frame.StrideY:row*frame.StrideY+width])
-	}
-	cb := make([]byte, cwidth*cheight)
-	cr := make([]byte, cwidth*cheight)
-	for row := 0; row < cheight; row++ {
-		copy(cb[row*cwidth:(row+1)*cwidth], frame.Cb[row*frame.StrideC:row*frame.StrideC+cwidth])
-		copy(cr[row*cwidth:(row+1)*cwidth], frame.Cr[row*frame.StrideC:row*frame.StrideC+cwidth])
-	}
 	return &image.YCbCr{
-		Y:              y,
-		Cb:             cb,
-		Cr:             cr,
-		YStride:        width,
-		CStride:        cwidth,
+		Y:              frame.Y,
+		Cb:             frame.Cb,
+		Cr:             frame.Cr,
+		YStride:        frame.StrideY,
+		CStride:        frame.StrideC,
 		SubsampleRatio: image.YCbCrSubsampleRatio420,
 		Rect:           image.Rect(0, 0, width, height),
 	}, nil

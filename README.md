@@ -22,7 +22,7 @@
 | 在 VA-API 设备上加速转码 | H.265 → VA-API 硬解、硬编 → H.264 | [`vaapi.NewAuto`](h265/vaapi/vaapi.go) | Linux x86_64/ARM64。探测 HEVC Main VLD 解码与 H.264 Main 编码会话，失败时回退纯 Go |
 | 从 H.264 取画面 | H.264 Annex-B → 8 位 YUV420 | [`h264dec.H264bsdDecodeInternal`](h264/h264dec) | 仅支持 Baseline/CAVLC 的 I/P 帧，无法解码 Main/CABAC |
 | 从 H.264 关键帧生成 JPEG 截图 | H.264 Annex-B → JPEG | [`snapshot.DecodeH264JPEG`](snapshot/h264.go) / [`snapshot.NewH264Decoder`](snapshot/h264.go) | 支持 Baseline/Main/High、8 位 4:2:0、逐行。可按最大宽高等比缩放并限制 JPEG 字节数；连续流复用 `H264Decoder` |
-| 从 H.265 关键帧生成 JPEG 截图 | H.265 Annex-B → JPEG | [`snapshot.DecodeH265JPEG`](snapshot/h265.go) / [`snapshot.NewH265Decoder`](snapshot/h265.go) | 使用仓库内 `h265/hevc` 解码，支持 8–16 位及 4:2:0/4:2:2/4:4:4/单色输入并转为 8 位 4:2:0。可按最大宽高等比缩放并限制 JPEG 字节数；连续流复用 `H265Decoder` |
+| 从 H.265 关键帧生成 JPEG 截图 | H.265 Annex-B → JPEG | [`snapshot.DecodeH265JPEG`](snapshot/h265.go) / [`snapshot.NewH265Decoder`](snapshot/h265.go) | 自动优先 RK3576 MPP / VA-API 硬件 HEVC 解码，失败回退纯 Go；纯 Go 支持 8–16 位及 4:2:0/4:2:2/4:4:4/单色输入并转为 8 位 4:2:0。可按最大宽高等比缩放并限制 JPEG 字节数；连续流复用 `H265Decoder` |
 | 把原始画面编码为 H.264 | 8 位 YUV420 → H.264 Annex-B | [`h264enc.NewEncoder`](h264/h264enc) + `EncodeFrame` | 默认 Baseline/CAVLC，可选 Main/CABAC。输出 I/P 帧 |
 | 从 H.265 取画面 | HEVC NAL 单元 → 按显示顺序排列的 `hevc.Picture` | [`hevc.Decoder.DecodeNAL`](h265/hevc/decoder.go) | 支持 8–16 位输入。流结束时用 `Flush` 排出重排序缓冲中的画面 |
 | 生成可独立解码的 H.265 帧 | `hevc.Frame` → HEVC NAL 单元 | [`hevc.NewEncoder`](h265/hevc/encoder.go) + `Encode` | 仅做帧内编码，每幅图像都是独立的 IDR 帧 |
@@ -277,6 +277,7 @@ if tc.FallbackReason != nil {
 }
 ```
 
+- **截图硬件解码**。`snapshot.NewH265Decoder` 会在初始化时依次探测 RK3576 MPP 与 VA-API 的 HEVC 解码会话，选中后直接输出 JPEG；两者均不可用或创建失败时回退纯 Go。可用 `HardwareBackend()` 查看后端名称（`rkmpp`/`vaapi`/空）、`FallbackReason()` 查看回退原因；`NewH265SoftwareDecoder` 可强制纯 Go。单帧 `DecodeH265JPEG` 在硬件解码失败时会用纯 Go 重试同一访问单元。`rkmpp.NewH265Decoder`/`vaapi.NewH265Decoder` 也提供直接输出 `[]*image.YCbCr`（8 位 4:2:0）的单路硬件解码接口。
 - **默认选择规则**。x86_64/ARM64 Linux 优先探测 VA-API；RK 平台（如 RK3576）没有 VA-API 驱动，应使用 [`rkmpp`](#自动硬件加速)——即使误调 `vaapi.NewAuto`，探测也会失败并回退纯 Go，不会产生假硬件输出。非 Linux 平台为明确返回 `ErrUnsupported` 的 stub，`NewAuto` 直接走软件。
 - **探测与回退**。`vaapi.Probe()` 扫描 DRM 设备（可用 `VAAPI_DRM_DEVICE` 显式指定）、加载 `libva.so.2`/`libva-drm.so.2`、查询 HEVC Main VLD 解码与 H.264 Main 编码入口，并真实创建销毁一次会话。探测失败、设备繁忙或初始化失败都会回退纯 Go，`FallbackReason` 保留原因。硬件路径使用 `Options` 的 GOP 和固定 QP，软件路径使用完整 `transcode.Options`。
 - **已验证范围**。真机验证为 AMD Renoir（VCN 2.0）+ libva 2.23/mesa radeonsi 的 1080p 300 帧硬件转码，输出 8,600,573 B、Y-PSNR 46.652 dB，Main profile 300 帧独立解码通过（数据见 [PERFORMANCE.md](PERFORMANCE.md)）。Intel iHD 驱动、4K、10-bit、动态分辨率中途变更等场景未实测。
@@ -289,13 +290,13 @@ if tc.FallbackReason != nil {
 |---|---|---|
 | [`h264/h264enc`](h264/h264enc) | 8 位 YUV420，Baseline/CAVLC 或 Main/CABAC | 支持码率控制和固定行分片。`SliceCount` 设为 `2` 或 `4` 可并行编码。直播建议设置正数 `GOP`，以便中途加入的客户端等到下一帧 IDR |
 | [`h264/h264dec`](h264/h264dec) | Baseline/CAVLC 的 I/P 帧，输出 8 位 YUV420 | 同一路流复用 `StorageT`。需保留画面时，在解码下一幅图像前复制像素数据 |
-| [`snapshot`](snapshot) | H.264 Annex-B（Baseline/Main/High、8 位 4:2:0、逐行）或 H.265 Annex-B（8–16 位、4:2:0/4:2:2/4:4:4/单色）→ JPEG | `DecodeH264JPEG`/`DecodeH265JPEG` 单帧关键帧截图；`H264Decoder`/`H265Decoder` 连续解码并输出显示顺序 JPEG。`Options` 控制 JPEG 质量、最大宽高、单帧块数上限和字节上限 |
+| [`snapshot`](snapshot) | H.264 Annex-B（Baseline/Main/High、8 位 4:2:0、逐行）或 H.265 Annex-B（8–16 位、4:2:0/4:2:2/4:4:4/单色）→ JPEG | `DecodeH264JPEG`/`DecodeH265JPEG` 单帧关键帧截图；`H264Decoder`/`H265Decoder` 连续解码并输出显示顺序 JPEG，H.265 自动优先 MPP/VA-API 硬件解码（`HardwareBackend()`/`FallbackReason()` 可诊断）。`Options` 控制 JPEG 质量、最大宽高、单帧块数上限和字节上限 |
 | [`h265/hevc`](h265/hevc) 解码 | 8–16 位，4:2:0、4:2:2、4:4:4 或单色。支持 B 帧、PCM、无损、缩放列表和部分范围扩展 | 支持 tiles 和波前并行。按显示顺序使用图像，读完后调用 `Picture.Release` |
 | [`h265/hevc`](h265/hevc) 编码 | 8–12 位，帧内 IDR，支持去块滤波、SAO、波前并行和 PCM 无损 | 高于 8 位时使用 `Y16`、`Cb16`、`Cr16` 平面。启用 `Lossless` 时忽略 `QP` |
 | [`h265/heic`](h265/heic) | HEVC 编码的 HEIF 图片和序列，支持透明通道、网格分块和色彩信息 | `DecodeConfig` 仅读尺寸和颜色模型，`DecodeThumbnail` 读取内嵌缩略图。静态图片编码支持 8–12 位 |
 | [`h265/transcode`](h265/transcode) | 将高位深、4:2:2、4:4:4 或单色输入转为 8 位 YUV420，再编码为 H.264 | 可选流水线和异步编码。开启 `CABAC` 且画面像素数达到 1280×720 时输出 Main，否则输出 Baseline。v0.3.0 起默认开启去块与 P 帧量化混合，可用 `DisableDeblock`/`DisablePFrameQPMix` 关闭 |
-| [`h265/rkmpp`](h265/rkmpp) | RK3576 MPP 硬解 HEVC、硬编 H.264 Main | `Probe` 检查可用性，`New` 固定硬件，`NewAuto` 自动选择。硬件使用 `GOP` 和固定 `QP` |
-| [`h265/vaapi`](h265/vaapi) | Linux VA-API 硬解 HEVC Main、硬编 H.264 Main，purego 无 cgo | `Probe` 检查可用性，`New` 固定硬件，`NewAuto` 自动选择并回退软件。硬件使用 `GOP` 和固定 `QP`；仅 Linux amd64/arm64 |
+| [`h265/rkmpp`](h265/rkmpp) | RK3576 MPP 硬解 HEVC（`H265Decoder` 输出 YCbCr420）、硬编 H.264 Main | `Probe` 检查可用性，`New` 固定硬件，`NewAuto` 自动选择；`NewH265Decoder` 提供单路硬件解码。硬件转码使用 `GOP` 和固定 `QP` |
+| [`h265/vaapi`](h265/vaapi) | Linux VA-API 硬解 HEVC Main（`H265Decoder` 输出 YCbCr420）、硬编 H.264 Main，purego 无 cgo | `Probe` 检查可用性，`New` 固定硬件，`NewAuto` 自动选择并回退软件；`NewH265Decoder` 提供单路硬件解码。硬件转码使用 `GOP` 和固定 `QP`；仅 Linux amd64/arm64 |
 
 **SIMD 加速**覆盖 `h264enc` 的 amd64 和 arm64 路径，以及 `hevc` 的 amd64（AVX2/AVX-512，含 SAO 与运动补偿）、arm64（NEON）和 riscv64（RVV，`GORISCV64=rva23u64`）路径。使用 `-tags noasm` 可切换到标量实现。
 
@@ -323,7 +324,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 ## 已知限制
 
 - **`h264dec`**：仅 Baseline/CAVLC、I/P 帧，不支持 CABAC、B 帧、Main/High、SVC；帧边缘极端分数 MV 超出安全余量时可能产生边缘像素差异。
-- **`snapshot`**：H.264 解码仅支持 8 位 4:2:0 逐行、Baseline/Main/High，场编码/MBAFF、10 位和其他色度格式会返回错误；H.265 通过 `h265/hevc` 支持 8–16 位及多种色度，但高于 8 位右移截为 8 位，非 4:2:0 按最近邻转换为 4:2:0。不做输入色彩范围转换，等比缩小使用最近邻采样；不解析 RTP/容器，也不具备 FFmpeg 对异常流的广泛容错能力。
+- **`snapshot`**：H.264 解码仅支持 8 位 4:2:0 逐行、Baseline/Main/High，场编码/MBAFF、10 位和其他色度格式会返回错误；H.265 纯 Go 通过 `h265/hevc` 支持 8–16 位及多种色度，高于 8 位右移截为 8 位，非 4:2:0 按最近邻转换为 4:2:0；H.265 硬件解码仅支持对应后端可解的 8 位 4:2:0 码流，不兼容时会返回错误（单帧入口自动回退纯 Go，连续入口需调用方改用 `NewH265SoftwareDecoder` 或从新关键帧重建）。不做输入色彩范围转换，等比缩小使用最近邻采样；不解析 RTP/容器，也不具备 FFmpeg 对异常流的广泛容错能力。
 - **`h264enc`**：仅 I/P 帧，不含 B 帧、High profile、SVC；`CABAC` 为 Main profile 可选路径。
 - **`hevc` 编码器**：仅 intra-only IDR，不做帧间预测；高位深/色度组合的已知上游限制见 `h265/doc.go`。
 - **`rkmpp`** 的硬件实测范围为 Linux ARM64、RK3576、MPP 1.3.9、1080p30、8-bit 4:2:0、固定 QP。系统须提供 MPP 共享库（如 `librockchip_mpp.so.1`）并允许访问 `/dev/mpp_service` 等设备节点。其他 RK 型号、4K、10-bit、4:2:2/4:4:4 和动态分辨率均不在支持范围内。原生库崩溃或永久阻塞无法在进程内自动恢复。

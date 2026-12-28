@@ -121,6 +121,139 @@ func TestH265DecoderChunkedContinuous(t *testing.T) {
 	}
 }
 
+// TestH265DecoderBackendInfo 验证后端信息与回退原因保持一致。
+func TestH265DecoderBackendInfo(t *testing.T) {
+	software := NewH265SoftwareDecoder(Options{})
+	if software.HardwareBackend() != "" || software.FallbackReason() != nil {
+		t.Fatal("强制软件解码器不应报告硬件后端或回退原因")
+	}
+	_ = software.Close()
+	decoder := NewH265Decoder(Options{})
+	defer func() { _ = decoder.Close() }()
+	name := decoder.HardwareBackend()
+	reason := decoder.FallbackReason()
+	if name == "" {
+		if reason == nil {
+			t.Fatal("纯 Go 回退时 FallbackReason 不应为空")
+		}
+		return
+	}
+	if name != "rkmpp" && name != "vaapi" {
+		t.Fatalf("未知硬件后端: %q", name)
+	}
+	if reason != nil {
+		t.Fatalf("选中硬件后端 %q 时不应保留回退原因: %v", name, reason)
+	}
+}
+
+// TestDecodeH265ChromaAndDepth 验证单色、4:2:2、4:4:4 和 10 位输入转换不崩溃且输出尺寸正确。
+func TestDecodeH265ChromaAndDepth(t *testing.T) {
+	const width, height = 64, 64
+	t.Run("mono", func(t *testing.T) {
+		enc, err := hevc.NewEncoder(hevc.EncoderOptions{Width: width, Height: height, QP: 26, Chroma: hevc.ChromaMono})
+		if err != nil {
+			t.Fatal(err)
+		}
+		y := make([]byte, width*height)
+		for i := range y {
+			y[i] = 180
+		}
+		nals, err := enc.Encode(hevc.Frame{Y: y, StrideY: width})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := DecodeH265JPEG(hevc.MarshalAnnexB(nals), Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, h, _ := decodeGray(t, raw)
+		if w != width || h != height {
+			t.Fatalf("尺寸=%dx%d", w, h)
+		}
+	})
+	for _, chroma := range []hevc.ChromaFormat{hevc.Chroma422, hevc.Chroma444} {
+		name := map[hevc.ChromaFormat]string{hevc.Chroma422: "4:2:2", hevc.Chroma444: "4:4:4"}[chroma]
+		t.Run(name, func(t *testing.T) {
+			enc, err := hevc.NewEncoder(hevc.EncoderOptions{Width: width, Height: height, QP: 26, Chroma: chroma})
+			if err != nil {
+				t.Fatal(err)
+			}
+			y := make([]byte, width*height)
+			for i := range y {
+				y[i] = 128
+			}
+			sw, sh := 2, 1
+			if chroma == hevc.Chroma444 {
+				sw, sh = 1, 1
+			}
+			cw, ch := width/sw, height/sh
+			cb := make([]byte, cw*ch)
+			cr := make([]byte, cw*ch)
+			for i := range cb {
+				cb[i], cr[i] = 200, 50
+			}
+			nals, err := enc.Encode(hevc.Frame{Y: y, Cb: cb, Cr: cr, StrideY: width, StrideC: cw})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := DecodeH265JPEG(hevc.MarshalAnnexB(nals), Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, h, _ := decodeGray(t, raw)
+			if w != width || h != height {
+				t.Fatalf("尺寸=%dx%d", w, h)
+			}
+		})
+	}
+	t.Run("10bit420", func(t *testing.T) {
+		enc, err := hevc.NewEncoder(hevc.EncoderOptions{Width: width, Height: height, QP: 26, BitDepth: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		y16 := make([]uint16, width*height)
+		for i := range y16 {
+			y16[i] = 160
+		}
+		c16 := make([]uint16, width/2*height/2)
+		for i := range c16 {
+			c16[i] = 512
+		}
+		nals, err := enc.Encode(hevc.Frame{Y16: y16, Cb16: c16, Cr16: append([]uint16(nil), c16...), StrideY: width, StrideC: width / 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := DecodeH265JPEG(hevc.MarshalAnnexB(nals), Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, h, _ := decodeGray(t, raw)
+		if w != width || h != height {
+			t.Fatalf("尺寸=%dx%d", w, h)
+		}
+	})
+}
+
+// TestGroupHEVCAccessUnits 验证多帧 NAL 流按参数集和首 slice 标志拆分为独立访问单元。
+func TestGroupHEVCAccessUnits(t *testing.T) {
+	// 两个最小访问单元：VPS/SPS/PPS + 首 slice，随后同帧第二 slice 与下一帧首 slice。
+	firstSlice := hevc.NALUnit{Type: hevc.NALIdrWRadl, RBSP: []byte{0x80}}
+	secondSlice := hevc.NALUnit{Type: hevc.NALIdrWRadl, RBSP: []byte{0x00}}
+	secondFrame := hevc.NALUnit{Type: hevc.NALTrailR, RBSP: []byte{0x80}}
+	nals := []hevc.NALUnit{
+		{Type: hevc.NALVPS}, {Type: hevc.NALSPS}, {Type: hevc.NALPPS},
+		firstSlice, secondSlice,
+		secondFrame,
+	}
+	groups := groupHEVCAccessUnits(nals)
+	if len(groups) != 2 {
+		t.Fatalf("访问单元=%d，期望 2", len(groups))
+	}
+	if len(groups[0]) != 5 || len(groups[1]) != 1 {
+		t.Fatalf("分组大小=%d/%d，期望 5/1", len(groups[0]), len(groups[1]))
+	}
+}
+
 // TestDecodeH265RealWorldStream 验证带 B 帧的真实 720p H.265 码流可连续输出 JPEG。
 func TestDecodeH265RealWorldStream(t *testing.T) {
 	data, err := os.ReadFile("../h265/hevc/testdata/realworld_720p.h265")

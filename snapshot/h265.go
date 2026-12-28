@@ -3,29 +3,101 @@
 package snapshot
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"sync"
 
 	"github.com/unitedrhino/video/h265/hevc"
+	"github.com/unitedrhino/video/h265/rkmpp"
+	"github.com/unitedrhino/video/h265/vaapi"
 )
+
+// h265HardwareDecoder 是 MPP 与 VA-API 硬件 H.265 解码器共有的解码接口。
+type h265HardwareDecoder interface {
+	Decode([]hevc.NALUnit) ([]*image.YCbCr, error)
+	Flush() ([]*image.YCbCr, error)
+	Close() error
+}
 
 // H265Decoder 是持续消费 Annex-B H.265 码流的截图解码器。
 // 同一实例必须按解码顺序接收同一路流；输入可跨调用拆分为任意字节块。
 // 输出图像按显示顺序返回，解码出错后调用方应新建实例或调用 Reset。
 type H265Decoder struct {
-	mu      sync.Mutex   // 串行保护底层解码器和缓冲。
-	decoder hevc.Decoder // video HEVC 纯 Go 解码器。
-	opts    Options      // 归一化后的输出选项。
-	pending []byte       // 尚未遇到下一个起始码的末尾 Annex-B 数据。
+	mu           sync.Mutex          // 串行保护底层解码器和缓冲。
+	decoder      hevc.Decoder        // video HEVC 纯 Go 解码器（未选中硬件时使用）。
+	hardware     h265HardwareDecoder // MPP/VA-API 硬件解码器；非 nil 时优先使用。
+	hardwareName string              // 当前硬件后端名称："rkmpp"、"vaapi" 或空。
+	fallbackErr  error               // 硬件探测/创建失败原因；纯 Go 回退时保留。
+	opts         Options             // 归一化后的输出选项。
+	pending      []byte              // 尚未遇到下一个起始码的末尾 Annex-B 数据。
+	closed       bool                // Close 之后拒绝继续解码。
 }
 
-// NewH265Decoder 创建 H.265 截图解码器，并按 Options 设置帧尺寸上限。
+// NewH265Decoder 创建 H.265 截图解码器，自动尝试 MPP/VA-API 硬件加速并回退纯 Go。
 func NewH265Decoder(opts Options) *H265Decoder {
 	opts = normalizeOptions(opts)
 	d := &H265Decoder{opts: opts}
-	d.decoder = newHEVCDecoder(opts)
+	d.initHardwareLocked()
+	if d.hardware == nil {
+		d.decoder = newHEVCDecoder(opts)
+	}
 	return d
+}
+
+// NewH265SoftwareDecoder 创建强制使用纯 Go 解码器的 H.265 截图解码器。
+// 硬件解码不支持当前码流时，调用方可在新的随机访问帧处改用本构造函数。
+func NewH265SoftwareDecoder(opts Options) *H265Decoder {
+	opts = normalizeOptions(opts)
+	return &H265Decoder{opts: opts, decoder: newHEVCDecoder(opts)}
+}
+
+// HardwareBackend 返回当前选中的硬件后端名称；空字符串表示正在使用纯 Go 回退。
+func (d *H265Decoder) HardwareBackend() string {
+	if d == nil {
+		return ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.hardwareName
+}
+
+// FallbackReason 返回未选中硬件的原因；使用硬件时返回 nil。
+func (d *H265Decoder) FallbackReason() error {
+	if d == nil {
+		return ErrInvalid
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.fallbackErr
+}
+
+// initHardwareLocked 依次探测 RK3576 MPP 与 VA-API，选中第一个可用解码会话。
+func (d *H265Decoder) initHardwareLocked() {
+	var reasons []error
+	if _, err := rkmpp.Probe(); err == nil {
+		if hw, openErr := rkmpp.NewH265Decoder(); openErr == nil {
+			d.hardware, d.hardwareName, d.fallbackErr = hw, "rkmpp", nil
+			return
+		} else {
+			reasons = append(reasons, openErr)
+		}
+	} else {
+		reasons = append(reasons, err)
+	}
+	if info, err := vaapi.Probe(); err == nil && info.HasHEVCDecode() {
+		if hw, openErr := vaapi.NewH265Decoder(); openErr == nil {
+			d.hardware, d.hardwareName, d.fallbackErr = hw, "vaapi", nil
+			return
+		} else {
+			reasons = append(reasons, openErr)
+		}
+	} else if err != nil {
+		reasons = append(reasons, err)
+	} else {
+		reasons = append(reasons, errors.New("snapshot: vaapi HEVC decode unavailable"))
+	}
+	d.hardware, d.hardwareName, d.fallbackErr = nil, "", errors.Join(reasons...)
 }
 
 // Reset 丢弃当前参数集、参考帧、重排序缓冲和未完成 NAL，重新开始解码。
@@ -34,9 +106,38 @@ func (d *H265Decoder) Reset() {
 		return
 	}
 	d.mu.Lock()
-	d.decoder = newHEVCDecoder(d.opts)
+	defer d.mu.Unlock()
+	if d.hardware != nil {
+		_ = d.hardware.Close()
+		d.hardware = nil
+		d.hardwareName = ""
+	}
+	d.fallbackErr = nil
 	d.pending = nil
-	d.mu.Unlock()
+	d.closed = false
+	d.initHardwareLocked()
+	if d.hardware == nil {
+		d.decoder = newHEVCDecoder(d.opts)
+	}
+}
+
+// Close 释放当前实例持有的硬件解码会话；重复调用幂等。
+func (d *H265Decoder) Close() error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil
+	}
+	d.closed = true
+	if d.hardware != nil {
+		err := d.hardware.Close()
+		d.hardware = nil
+		return err
+	}
+	return nil
 }
 
 // Decode 送入一段 Annex-B 数据，返回当前已就绪的 JPEG（按显示顺序）。
@@ -47,6 +148,9 @@ func (d *H265Decoder) Decode(annexB []byte) ([][]byte, error) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return nil, ErrInvalid
+	}
 	d.pending = append(d.pending, annexB...)
 	nals, rest := takeCompleteNALs(d.pending)
 	d.pending = rest
@@ -63,12 +167,24 @@ func (d *H265Decoder) Flush() ([][]byte, error) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return nil, ErrInvalid
+	}
 	images, err := d.decodeNALs(takeTailNALs(d.pending))
 	d.pending = nil
 	if err != nil {
 		return nil, err
 	}
-	tail, err := d.encodePictures(d.decoder.Flush())
+	var tail [][]byte
+	if d.hardware != nil {
+		pics, flushErr := d.hardware.Flush()
+		if flushErr != nil {
+			return nil, fmt.Errorf("snapshot: h265 %s flush: %w", d.hardwareName, flushErr)
+		}
+		tail, err = d.encodeHardwareImages(pics)
+	} else {
+		tail, err = d.encodePictures(d.decoder.Flush())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -86,15 +202,27 @@ func DecodeH265JPEG(annexB []byte, opts Options) ([]byte, error) {
 		return nil, ErrInvalid
 	}
 	d := NewH265Decoder(opts)
+	hardware := d.HardwareBackend() != ""
 	images, err := d.Decode(annexB)
+	if err == nil {
+		var tail [][]byte
+		tail, err = d.Flush()
+		images = append(images, tail...)
+	}
+	_ = d.Close()
+	if err != nil && hardware {
+		// 单帧截图可在硬件不支持的 profile/格式上直接回退纯 Go 重试同一访问单元。
+		software := NewH265SoftwareDecoder(opts)
+		images, err = software.Decode(annexB)
+		if err == nil {
+			var tail [][]byte
+			tail, err = software.Flush()
+			images = append(images, tail...)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	tail, err := d.Flush()
-	if err != nil {
-		return nil, err
-	}
-	images = append(images, tail...)
 	if len(images) == 0 {
 		return nil, ErrNoFrame
 	}
@@ -112,6 +240,21 @@ func newHEVCDecoder(opts Options) hevc.Decoder {
 
 // decodeNALs 逐个 NAL 解码并把返回图像编码为 JPEG；对每幅 Picture 及时 Release。
 func (d *H265Decoder) decodeNALs(nals []hevc.NALUnit) ([][]byte, error) {
+	if d.hardware != nil {
+		var images [][]byte
+		for _, au := range groupHEVCAccessUnits(nals) {
+			pics, err := d.hardware.Decode(au)
+			if err != nil {
+				return nil, fmt.Errorf("snapshot: h265 %s decode: %w", d.hardwareName, err)
+			}
+			encoded, err := d.encodeHardwareImages(pics)
+			if err != nil {
+				return nil, err
+			}
+			images = append(images, encoded...)
+		}
+		return images, nil
+	}
 	var images [][]byte
 	for _, nal := range nals {
 		pics, err := d.decoder.DecodeNAL(nal)
@@ -125,6 +268,58 @@ func (d *H265Decoder) decodeNALs(nals []hevc.NALUnit) ([][]byte, error) {
 		}
 	}
 	return images, nil
+}
+
+// groupHEVCAccessUnits 将连续 NAL 按访问单元分组；参数集/AUD/EOS 和首个 VCL slice 作为新 AU 边界。
+// 硬件解码器每次只接收一个完整访问单元。
+func groupHEVCAccessUnits(nals []hevc.NALUnit) [][]hevc.NALUnit {
+	var groups [][]hevc.NALUnit
+	var current []hevc.NALUnit
+	hasVCL := false
+	flush := func() {
+		if len(current) > 0 {
+			groups = append(groups, current)
+			current = nil
+			hasVCL = false
+		}
+	}
+	for _, nal := range nals {
+		if hasVCL && (nal.Type == hevc.NALVPS || nal.Type == hevc.NALSPS || nal.Type == hevc.NALPPS ||
+			nal.Type == hevc.NALAUD || nal.Type == hevc.NALEOS || nal.Type == hevc.NALEOB) {
+			flush()
+		}
+		if nal.Type.IsVCL() && len(nal.RBSP) > 0 && nal.RBSP[0]&0x80 != 0 && hasVCL {
+			flush()
+		}
+		current = append(current, nal)
+		if nal.Type.IsVCL() {
+			hasVCL = true
+		}
+	}
+	flush()
+	return groups
+}
+
+// encodeHardwareImages 校验硬件输出尺寸并按 Options 编码为 JPEG。
+func (d *H265Decoder) encodeHardwareImages(images []*image.YCbCr) ([][]byte, error) {
+	if len(images) == 0 {
+		return nil, nil
+	}
+	out := make([][]byte, 0, len(images))
+	for _, img := range images {
+		if img == nil || img.Rect.Dx() <= 0 || img.Rect.Dy() <= 0 {
+			return nil, ErrInvalid
+		}
+		if d.opts.MaxFrameMBs > 0 && img.Rect.Dx()*img.Rect.Dy() > d.opts.MaxFrameMBs*256 {
+			return nil, ErrLimit
+		}
+		encoded, err := encodeYCbCr(img, d.opts)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, encoded)
+	}
+	return out, nil
 }
 
 // encodePictures 将解码图片转换为紧凑 YCbCr420 后编码 JPEG，并始终释放解码器缓冲。
@@ -215,6 +410,14 @@ func findAnnexBStartCode(data []byte, start int) (scStart, payload int, ok bool)
 	return 0, 0, false
 }
 
+// HEVC Picture.ChromaFormat 存储 chroma_format_idc 数值；与 hevc.ChromaFormat 枚举不同。
+const (
+	hevcChromaMono = 0 // 单色，无 Cb/Cr 平面。
+	hevcChroma420  = 1 // 4:2:0。
+	hevcChroma422  = 2 // 4:2:2。
+	hevcChroma444  = 3 // 4:4:4。
+)
+
 // pictureToYCbCr 把 HEVC 解码图片裁剪为显示区域并转换为紧凑 8 位 YCbCr420。
 func pictureToYCbCr(pic *hevc.Picture) (*image.YCbCr, error) {
 	if pic == nil || pic.CropW <= 0 || pic.CropH <= 0 {
@@ -224,8 +427,31 @@ func pictureToYCbCr(pic *hevc.Picture) (*image.YCbCr, error) {
 	if pic.CropX < 0 || pic.CropY < 0 || pic.CropX+width > pic.Width || pic.CropY+height > pic.Height {
 		return nil, ErrInvalid
 	}
-	if pic.StrideY < pic.Width || (pic.ChromaFormat != int(hevc.ChromaMono) && pic.StrideC < pic.WidthC) {
+	if pic.StrideY < pic.Width || (pic.ChromaFormat != hevcChromaMono && pic.StrideC < pic.WidthC) {
 		return nil, ErrInvalid
+	}
+	// 常见 8 位 4:2:0：直接引用 Picture 平面，JPEG 编码同步完成后才 Release，无需复制。
+	if pic.ChromaFormat == hevcChroma420 && pic.BitDepth <= 8 && pic.BitDepthC <= 8 &&
+		pic.Y16 == nil && pic.Cb16 == nil && pic.Cr16 == nil && pic.CropX%2 == 0 && pic.CropY%2 == 0 {
+		cwidth, cheight := (width+1)/2, (height+1)/2
+		if pic.StrideC >= cwidth {
+			yOff := pic.CropY*pic.StrideY + pic.CropX
+			cOff := (pic.CropY/2)*pic.StrideC + pic.CropX/2
+			if yOff >= 0 && cOff >= 0 &&
+				yOff+(height-1)*pic.StrideY+width <= len(pic.Y) &&
+				cOff+(cheight-1)*pic.StrideC+cwidth <= len(pic.Cb) &&
+				cOff+(cheight-1)*pic.StrideC+cwidth <= len(pic.Cr) {
+				return &image.YCbCr{
+					Y:              pic.Y[yOff:],
+					Cb:             pic.Cb[cOff:],
+					Cr:             pic.Cr[cOff:],
+					YStride:        pic.StrideY,
+					CStride:        pic.StrideC,
+					SubsampleRatio: image.YCbCrSubsampleRatio420,
+					Rect:           image.Rect(0, 0, width, height),
+				}, nil
+			}
+		}
 	}
 	y := make([]byte, width*height)
 	for row := 0; row < height; row++ {
@@ -242,7 +468,7 @@ func pictureToYCbCr(pic *hevc.Picture) (*image.YCbCr, error) {
 	cwidth, cheight := (width+1)/2, (height+1)/2
 	cb := make([]byte, cwidth*cheight)
 	cr := make([]byte, cwidth*cheight)
-	if pic.ChromaFormat == int(hevc.ChromaMono) {
+	if pic.ChromaFormat == hevcChromaMono {
 		for i := range cb {
 			cb[i], cr[i] = 128, 128
 		}
