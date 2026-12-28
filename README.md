@@ -22,6 +22,7 @@
 | 在 VA-API 设备上加速转码 | H.265 → VA-API 硬解、硬编 → H.264 | [`vaapi.NewAuto`](h265/vaapi/vaapi.go) | Linux x86_64/ARM64。探测 HEVC Main VLD 解码与 H.264 Main 编码会话，失败时回退纯 Go |
 | 从 H.264 取画面 | H.264 Annex-B → 8 位 YUV420 | [`h264dec.H264bsdDecodeInternal`](h264/h264dec) | 仅支持 Baseline/CAVLC 的 I/P 帧，无法解码 Main/CABAC |
 | 从 H.264 关键帧生成 JPEG 截图 | H.264 Annex-B → JPEG | [`snapshot.DecodeH264JPEG`](snapshot/h264.go) / [`snapshot.NewH264Decoder`](snapshot/h264.go) | 支持 Baseline/Main/High、8 位 4:2:0、逐行。可按最大宽高等比缩放并限制 JPEG 字节数；连续流复用 `H264Decoder` |
+| 从 H.265 关键帧生成 JPEG 截图 | H.265 Annex-B → JPEG | [`snapshot.DecodeH265JPEG`](snapshot/h265.go) / [`snapshot.NewH265Decoder`](snapshot/h265.go) | 使用仓库内 `h265/hevc` 解码，支持 8–16 位及 4:2:0/4:2:2/4:4:4/单色输入并转为 8 位 4:2:0。可按最大宽高等比缩放并限制 JPEG 字节数；连续流复用 `H265Decoder` |
 | 把原始画面编码为 H.264 | 8 位 YUV420 → H.264 Annex-B | [`h264enc.NewEncoder`](h264/h264enc) + `EncodeFrame` | 默认 Baseline/CAVLC，可选 Main/CABAC。输出 I/P 帧 |
 | 从 H.265 取画面 | HEVC NAL 单元 → 按显示顺序排列的 `hevc.Picture` | [`hevc.Decoder.DecodeNAL`](h265/hevc/decoder.go) | 支持 8–16 位输入。流结束时用 `Flush` 排出重排序缓冲中的画面 |
 | 生成可独立解码的 H.265 帧 | `hevc.Frame` → HEVC NAL 单元 | [`hevc.NewEncoder`](h265/hevc/encoder.go) + `Encode` | 仅做帧内编码，每幅图像都是独立的 IDR 帧 |
@@ -288,7 +289,7 @@ if tc.FallbackReason != nil {
 |---|---|---|
 | [`h264/h264enc`](h264/h264enc) | 8 位 YUV420，Baseline/CAVLC 或 Main/CABAC | 支持码率控制和固定行分片。`SliceCount` 设为 `2` 或 `4` 可并行编码。直播建议设置正数 `GOP`，以便中途加入的客户端等到下一帧 IDR |
 | [`h264/h264dec`](h264/h264dec) | Baseline/CAVLC 的 I/P 帧，输出 8 位 YUV420 | 同一路流复用 `StorageT`。需保留画面时，在解码下一幅图像前复制像素数据 |
-| [`snapshot`](snapshot) | H.264 Annex-B（Baseline/Main/High、8 位 4:2:0、逐行）→ JPEG | `DecodeH264JPEG` 单帧关键帧截图；`H264Decoder` 连续解码并输出显示顺序 JPEG。`Options` 控制 JPEG 质量、最大宽高、单帧宏块数和字节上限 |
+| [`snapshot`](snapshot) | H.264 Annex-B（Baseline/Main/High、8 位 4:2:0、逐行）或 H.265 Annex-B（8–16 位、4:2:0/4:2:2/4:4:4/单色）→ JPEG | `DecodeH264JPEG`/`DecodeH265JPEG` 单帧关键帧截图；`H264Decoder`/`H265Decoder` 连续解码并输出显示顺序 JPEG。`Options` 控制 JPEG 质量、最大宽高、单帧块数上限和字节上限 |
 | [`h265/hevc`](h265/hevc) 解码 | 8–16 位，4:2:0、4:2:2、4:4:4 或单色。支持 B 帧、PCM、无损、缩放列表和部分范围扩展 | 支持 tiles 和波前并行。按显示顺序使用图像，读完后调用 `Picture.Release` |
 | [`h265/hevc`](h265/hevc) 编码 | 8–12 位，帧内 IDR，支持去块滤波、SAO、波前并行和 PCM 无损 | 高于 8 位时使用 `Y16`、`Cb16`、`Cr16` 平面。启用 `Lossless` 时忽略 `QP` |
 | [`h265/heic`](h265/heic) | HEVC 编码的 HEIF 图片和序列，支持透明通道、网格分块和色彩信息 | `DecodeConfig` 仅读尺寸和颜色模型，`DecodeThumbnail` 读取内嵌缩略图。静态图片编码支持 8–12 位 |
@@ -322,7 +323,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 ## 已知限制
 
 - **`h264dec`**：仅 Baseline/CAVLC、I/P 帧，不支持 CABAC、B 帧、Main/High、SVC；帧边缘极端分数 MV 超出安全余量时可能产生边缘像素差异。
-- **`snapshot`**：H.264 解码仅支持 8 位 4:2:0 逐行、Baseline/Main/High，场编码/MBAFF、10 位和其他色度格式会返回错误；不做输入色彩范围转换，等比缩小使用最近邻采样；不解析 RTP/容器，也不具备 FFmpeg 对异常流的广泛容错能力。
+- **`snapshot`**：H.264 解码仅支持 8 位 4:2:0 逐行、Baseline/Main/High，场编码/MBAFF、10 位和其他色度格式会返回错误；H.265 通过 `h265/hevc` 支持 8–16 位及多种色度，但高于 8 位右移截为 8 位，非 4:2:0 按最近邻转换为 4:2:0。不做输入色彩范围转换，等比缩小使用最近邻采样；不解析 RTP/容器，也不具备 FFmpeg 对异常流的广泛容错能力。
 - **`h264enc`**：仅 I/P 帧，不含 B 帧、High profile、SVC；`CABAC` 为 Main profile 可选路径。
 - **`hevc` 编码器**：仅 intra-only IDR，不做帧间预测；高位深/色度组合的已知上游限制见 `h265/doc.go`。
 - **`rkmpp`** 的硬件实测范围为 Linux ARM64、RK3576、MPP 1.3.9、1080p30、8-bit 4:2:0、固定 QP。系统须提供 MPP 共享库（如 `librockchip_mpp.so.1`）并允许访问 `/dev/mpp_service` 等设备节点。其他 RK 型号、4K、10-bit、4:2:2/4:4:4 和动态分辨率均不在支持范围内。原生库崩溃或永久阻塞无法在进程内自动恢复。

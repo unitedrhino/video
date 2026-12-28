@@ -31,7 +31,7 @@ type Options struct {
 	MaxWidth int
 	// MaxHeight 是输出最大高度，0 表示不限制；与 MaxWidth 一起保持画面宽高比。
 	MaxHeight int
-	// MaxFrameMBs 是单帧宏块数上限，0 表示不额外限制；用于约束底层解码器分配。
+	// MaxFrameMBs 是单帧 16x16 块数上限，0 表示不额外限制；H.264 直接限制宏块数，H.265 按 MaxFrameMBs*256 像素限制帧尺寸。
 	MaxFrameMBs int
 	// MaxBytes 是单张 JPEG 字节数上限，0 表示不限制；超限时返回 ErrLimit。
 	MaxBytes int
@@ -154,16 +154,21 @@ func (d *H264Decoder) encodeFrame(frame *avcdecoder.Frame) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	width, height := fitSize(src.Rect.Dx(), src.Rect.Dy(), d.opts.MaxWidth, d.opts.MaxHeight)
+	return encodeYCbCr(src, d.opts)
+}
+
+// encodeYCbCr 按输出选项缩放并编码一张 YCbCr420 图像为 JPEG。
+func encodeYCbCr(src *image.YCbCr, opts Options) ([]byte, error) {
+	width, height := fitSize(src.Rect.Dx(), src.Rect.Dy(), opts.MaxWidth, opts.MaxHeight)
 	var img image.Image = src
 	if width != src.Rect.Dx() || height != src.Rect.Dy() {
 		img = downscaleNearestYCbCr(src, width, height)
 	}
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: d.opts.Quality}); err != nil {
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: opts.Quality}); err != nil {
 		return nil, fmt.Errorf("snapshot: encode jpeg: %w", err)
 	}
-	if d.opts.MaxBytes > 0 && buf.Len() > d.opts.MaxBytes {
+	if opts.MaxBytes > 0 && buf.Len() > opts.MaxBytes {
 		return nil, ErrLimit
 	}
 	return buf.Bytes(), nil
