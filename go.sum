@@ -1,4 +1,10 @@
 github.com/ebitengine/purego v0.10.1 h1:dewVBCBT2GaMu1SrNTYxQhgQBethzfhiwvZiLGP/qyY=
 github.com/ebitengine/purego v0.10.1/go.mod h1:iIjxzd6CiRiOG0UyXP+V1+jWqUXVjPKLAI0mRfJZTmQ=
+github.com/go-avkit/bitstream v0.4.0 h1:cpPNgKWeAjEpTzjORXPH4Advu2BdtCBHloQXSwgl+pk=
+github.com/go-avkit/bitstream v0.4.0/go.mod h1:aA50I8nXKyJu6ElfTHM957BRrx5JjgSYUxs++n5VM8o=
+github.com/go-avkit/h264 v0.0.0-20261125002934-fd72c3111e78 h1:YnkwMPC8X+hld91bcY2UB+7L/O3NSyLJIzcagSvZHuE=
+github.com/go-avkit/h264 v0.0.0-20261125002934-fd72c3111e78/go.mod h1:pV4PlD0loEiFsV9+A3tNZtCmbPjHoLTIKB7m1oGvREs=
+github.com/go-videodsp/kernels v0.21.0 h1:wXb5PliwZsrQqQyzvC9ga2+1bYjGHfO6WIXCIPLY2/U=
+github.com/go-videodsp/kernels v0.21.0/go.mod h1:+nQCn5NvYhjT8DtUqSplgir5dB4D66rqiGd8R3fimBE=
 golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
 golang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=

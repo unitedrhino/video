@@ -4,7 +4,7 @@
   <a href="README.md">简体中文</a> | <a href="README_en.md">English</a>
 </p>
 
-**A pure-Go video library for real-time H.265 → H.264 transcoding, H.264 and H.265 encoding and decoding, HEIC images, and hardware acceleration via RK3576 MPP or Linux VA-API.**
+**A pure-Go video library for real-time H.265 → H.264 transcoding, H.264 and H.265 encoding and decoding, H.264-to-JPEG snapshots, HEIC images, and hardware acceleration via RK3576 MPP or Linux VA-API.**
 
 `video` started in the UnitedRhino IoT platform's `share` module. You can embed it in a Go service or edge gateway, build with `CGO_ENABLED=0`, and run without an FFmpeg process. The library uses no cgo. Hardware acceleration requires the system Rockchip MPP or libva shared library and access to the device nodes.
 
@@ -21,6 +21,7 @@ If a camera sends H.265 and the player only accepts H.264, use `transcode.New` f
 | Accelerate transcoding on RK3576 | H.265 → MPP decode and encode → H.264 | [`rkmpp.NewAuto`](h265/rkmpp/auto.go) | Linux ARM64. Falls back to pure Go if probing or preallocation at known dimensions fails. Callers handle runtime errors |
 | Accelerate transcoding on VA-API devices | H.265 → VA-API decode and encode → H.264 | [`vaapi.NewAuto`](h265/vaapi/vaapi.go) | Linux x86_64/ARM64. Probes HEVC Main VLD decode and H.264 Main encode sessions, and falls back to pure Go when unavailable |
 | Extract H.264 pictures | H.264 Annex-B → 8-bit YUV420 | [`h264dec.H264bsdDecodeInternal`](h264/h264dec) | Baseline/CAVLC I/P frames only. Main/CABAC inputs are unsupported |
+| Generate a JPEG snapshot from an H.264 keyframe | H.264 Annex-B → JPEG | [`snapshot.DecodeH264JPEG`](snapshot/h264.go) / [`snapshot.NewH264Decoder`](snapshot/h264.go) | Baseline/Main/High progressive 8-bit 4:2:0. Supports fitting within maximum width and height and a JPEG byte limit. Reuse `H264Decoder` for continuous streams |
 | Encode raw pictures as H.264 | 8-bit YUV420 → H.264 Annex-B | [`h264enc.NewEncoder`](h264/h264enc) + `EncodeFrame` | Baseline/CAVLC by default, optional Main/CABAC. Outputs I/P frames |
 | Extract H.265 pictures | HEVC NAL units → `hevc.Picture` values in display order | [`hevc.Decoder.DecodeNAL`](h265/hevc/decoder.go) | Accepts 8–16-bit input. Call `Flush` at end of stream to drain reordered pictures |
 | Encode independent H.265 pictures | `hevc.Frame` → HEVC NAL units | [`hevc.NewEncoder`](h265/hevc/encoder.go) + `Encode` | Intra-only. Every picture is a self-contained IDR frame |
@@ -31,7 +32,7 @@ If a camera sends H.265 and the player only accepts H.264, use `transcode.New` f
 ### How UnitedRhino uses video
 
 - For **camera previews**, `avsvr` transcodes for clients that need H.264. If a hardware backend fails at runtime, the service releases the old instance and restarts software transcoding at the next complete random access point with parameter sets.
-- For **video call snapshots**, `imsvr` uses `h264dec` to decode compatible H.264 frames to YUV420. The service then resizes the pictures and encodes JPEGs for visual analysis.
+- For **video call or camera snapshots**, call `snapshot` to decode complete H.264 Annex-B access units directly to JPEG (one frame or a continuous stream) for visual analysis or device display.
 
 **Annex-B** denotes a video elementary stream with start codes between NAL units. For RTSP or MP4 input, the application first extracts video data from RTP packets or the container. It also handles output muxing and audio/video sync. Pair this library with [unitedrhino/audio](https://github.com/unitedrhino/audio) for audio codecs, resampling, and audio timestamps.
 
@@ -53,7 +54,7 @@ All four-way and long-film outputs independently decode as H.264 Main, 1920×108
 
 ## Quick start
 
-With Go 1.25 or later, install the [package you need](#capability-matrix) in your own project. Run `go get github.com/unitedrhino/video/h265/transcode@v0.3.0` for pure-Go transcoding, `go get github.com/unitedrhino/video/h265/rkmpp@v0.3.0` for RK3576 hardware selection, or `go get github.com/unitedrhino/video/h265/vaapi@v0.3.0` for VA-API hardware selection. Import the packages in your code, then run `go mod tidy`.
+With Go 1.27.4 or later, install the [package you need](#capability-matrix) in your own project. Run `go get github.com/unitedrhino/video/h265/transcode@v0.3.0` for pure-Go transcoding, `go get github.com/unitedrhino/video/h265/rkmpp@v0.3.0` for RK3576 hardware selection, or `go get github.com/unitedrhino/video/h265/vaapi@v0.3.0` for VA-API hardware selection. Import the packages in your code, then run `go mod tidy`.
 
 To try transcoding, run this [short file example](examples/transcode/main.go) from the repository root. It streams stdin along NAL boundaries, writes each H.264 access unit immediately, and produces a 1280×720 elementary stream using pure Go without buffering the whole input or output.
 
@@ -285,6 +286,7 @@ Prefix each path with `github.com/unitedrhino/video/` when importing a package. 
 |---|---|---|
 | [`h264/h264enc`](h264/h264enc) | 8-bit YUV420, Baseline/CAVLC or Main/CABAC | Supports rate control and fixed-row slices. Set `SliceCount` to `2` or `4` for parallel encoding. A positive `GOP` gives viewers joining a live stream periodic IDR frames |
 | [`h264/h264dec`](h264/h264dec) | Baseline/CAVLC I/P frames to 8-bit YUV420 | Reuse `StorageT` for one stream. To retain a picture, copy its pixels before decoding the next one |
+| [`snapshot`](snapshot) | H.264 Annex-B (Baseline/Main/High, 8-bit 4:2:0, progressive) → JPEG | `DecodeH264JPEG` for a single keyframe snapshot; `H264Decoder` for continuous decoding in display order. `Options` controls JPEG quality, maximum width/height, per-frame macroblock limit, and byte limit |
 | [`h265/hevc`](h265/hevc) decode | 8–16 bits, 4:2:0, 4:2:2, 4:4:4, or monochrome. Supports B frames, PCM, lossless coding, scaling lists, and selected range extensions | Supports tiles and wavefront parallelism. Consume pictures in display order, then call `Picture.Release` |
 | [`h265/hevc`](h265/hevc) encode | 8–12 bits, intra-only IDR, deblocking, SAO, wavefront parallelism, and lossless PCM | Supply `Y16`, `Cb16`, and `Cr16` planes above 8 bits. `Lossless` ignores `QP` |
 | [`h265/heic`](h265/heic) | HEVC-coded HEIF images and sequences, alpha, grid tiles, and color information | `DecodeConfig` reads dimensions and color model only. `DecodeThumbnail` reads an embedded thumbnail. Still image encoding supports 8–12 bits |
@@ -309,11 +311,12 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 - `h265/hevc/testdata` bundles the JCT-VC conformance suite and regression streams; `h265/heic/testdata` bundles HEIC fixtures. Tests need no network.
 - Cross-checks against FFmpeg/dec265 run automatically when those tools are available and skip otherwise; `rkmpp` and `vaapi` hardware tests are skipped by default.
 - Deterministic streams, parallel-slice consistency, independent-decode round trips, Tag/Meta, and async harvesting are covered by regression tests.
-- Benchmarks nominally use the Go 1.27.5 toolchain (the library `go.mod` stays at go1.25.0); builds and tests always run with `CGO_ENABLED=0`.
+- Benchmarks nominally use the Go 1.27.5 toolchain (the library `go.mod` is go1.27.4); builds and tests always run with `CGO_ENABLED=0`.
 
 ## Known limitations
 
 - **`h264dec`**: Baseline/CAVLC I/P only; no CABAC, B frames, Main/High, or SVC. Extreme fractional MVs at frame edges beyond the padding safety margin may differ by edge pixels.
+- **`snapshot`**: H.264 decoding supports progressive 8-bit 4:2:0 Baseline/Main/High only; field/MBAFF, 10-bit, and other chroma formats return errors. It does not convert input color ranges, uses nearest-neighbor downscaling, does not parse RTP or containers, and does not match FFmpeg's broad tolerance for corrupt streams.
 - **`h264enc`**: I/P frames only; no B frames, High profile, or SVC. `CABAC` is the optional Main profile path.
 - **`hevc` encoder**: intra-only IDR with no inter prediction; known upstream limitations for high-bit-depth/chroma combinations are documented in `h265/doc.go`.
 - **`rkmpp`** hardware testing covers Linux ARM64, RK3576, MPP 1.3.9, 1080p30, 8-bit 4:2:0 and fixed QP. The host must supply the MPP shared library (such as `librockchip_mpp.so.1`) and access to device nodes including `/dev/mpp_service`. Other RK models, 4K, 10-bit, 4:2:2/4:4:4 and dynamic resolution are outside the supported scope. Native crashes or permanent hangs cannot trigger an in-process fallback.
@@ -327,6 +330,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 - [gen2brain/h265](https://github.com/gen2brain/h265) (MIT) — upstream for `h265/hevc` and `h265/heic`; decoder ports from [rust_h265](https://github.com/roticv/rust_h265) and [oxideav-h265](https://github.com/OxideAV/oxideav-h265)
 - [lieff/minih264](https://github.com/lieff/minih264) (CC0) — base for `h264/h264enc`
 - [oneam/h264bsd](https://github.com/oneam/h264bsd) / AOSP (Apache-2.0) — base for `h264/h264dec`
+- [go-avkit/h264](https://github.com/go-avkit/h264) (BSD-3-Clause; decoder derived from [oops1/go.264](https://github.com/oops1/go.264) v1.12.0 under BSD-2-Clause) and its dependencies [go-avkit/bitstream](https://github.com/go-avkit/bitstream), [go-videodsp/kernels](https://github.com/go-videodsp/kernels) (BSD-3-Clause) — H.264 decoding for `snapshot`
 - [shibukawa/hwmediacodec](https://github.com/shibukawa/hwmediacodec) (Apache-2.0, trimmed sources, see [NOTICE](h265/vaapi/NOTICE.md)) — base for the `h265/vaapi` engine
 - Rockchip MPP, libva/libva-drm — runtime shared libraries for hardware transcoding (not bundled)
 

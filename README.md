@@ -4,7 +4,7 @@
   <a href="README.md">简体中文</a> | <a href="README_en.md">English</a>
 </p>
 
-**纯 Go 视频库，支持 H.265 → H.264 实时转码、H.264 与 H.265 编解码、HEIC 图像处理，以及 RK3576 MPP 与 Linux VA-API 硬件加速。**
+**纯 Go 视频库，支持 H.265 → H.264 实时转码、H.264 与 H.265 编解码、H.264 转 JPEG 截图、HEIC 图像处理，以及 RK3576 MPP 与 Linux VA-API 硬件加速。**
 
 `video` 从联犀物联网平台的 `share` 模块独立出来，可以直接嵌入 Go 服务或边缘网关。支持 `CGO_ENABLED=0` 构建，全程无 cgo、无需启动 FFmpeg 进程。启用硬件加速时由系统提供 Rockchip MPP 或 libva 共享库和设备访问权限。
 
@@ -21,6 +21,7 @@
 | 在 RK3576 上加速转码 | H.265 → MPP 硬解、硬编 → H.264 | [`rkmpp.NewAuto`](h265/rkmpp/auto.go) | Linux ARM64。探测或按已知宽高预分配失败时回退纯 Go，运行中错误由调用方处理 |
 | 在 VA-API 设备上加速转码 | H.265 → VA-API 硬解、硬编 → H.264 | [`vaapi.NewAuto`](h265/vaapi/vaapi.go) | Linux x86_64/ARM64。探测 HEVC Main VLD 解码与 H.264 Main 编码会话，失败时回退纯 Go |
 | 从 H.264 取画面 | H.264 Annex-B → 8 位 YUV420 | [`h264dec.H264bsdDecodeInternal`](h264/h264dec) | 仅支持 Baseline/CAVLC 的 I/P 帧，无法解码 Main/CABAC |
+| 从 H.264 关键帧生成 JPEG 截图 | H.264 Annex-B → JPEG | [`snapshot.DecodeH264JPEG`](snapshot/h264.go) / [`snapshot.NewH264Decoder`](snapshot/h264.go) | 支持 Baseline/Main/High、8 位 4:2:0、逐行。可按最大宽高等比缩放并限制 JPEG 字节数；连续流复用 `H264Decoder` |
 | 把原始画面编码为 H.264 | 8 位 YUV420 → H.264 Annex-B | [`h264enc.NewEncoder`](h264/h264enc) + `EncodeFrame` | 默认 Baseline/CAVLC，可选 Main/CABAC。输出 I/P 帧 |
 | 从 H.265 取画面 | HEVC NAL 单元 → 按显示顺序排列的 `hevc.Picture` | [`hevc.Decoder.DecodeNAL`](h265/hevc/decoder.go) | 支持 8–16 位输入。流结束时用 `Flush` 排出重排序缓冲中的画面 |
 | 生成可独立解码的 H.265 帧 | `hevc.Frame` → HEVC NAL 单元 | [`hevc.NewEncoder`](h265/hevc/encoder.go) + `Encode` | 仅做帧内编码，每幅图像都是独立的 IDR 帧 |
@@ -31,7 +32,7 @@
 ### 联犀中的用法
 
 - **预览摄像头画面**时，`avsvr` 为需要 H.264 的客户端转码。若硬件后端在运行中报错，服务释放旧实例，从下一个带参数集的完整随机访问帧开始软件转码。
-- **从视频通话中抽帧**时，`imsvr` 用 `h264dec` 将兼容的 H.264 帧解成 YUV420，再由服务缩放、生成 JPEG，供视觉分析使用。
+- **从视频通话或摄像头画面抽帧**时，可直接调用 `snapshot` 把完整 H.264 Annex-B 访问单元解码为 JPEG（单帧或连续流），用于视觉分析或设备显示。
 
 表中的 **Annex-B** 是用起始码分隔 NAL 单元的视频裸流。处理 RTSP 或 MP4 输入时，应用需先从 RTP 包或容器中提取视频数据，再交给编解码器。应用负责输出封装和音视频同步，音频编解码、重采样和时间戳处理可搭配 [unitedrhino/audio](https://github.com/unitedrhino/audio)。
 
@@ -53,7 +54,7 @@
 
 ## 快速上手
 
-使用 Go 1.25 或更高版本，在自己的项目里按[包路径](#能力矩阵)安装。纯 Go 转码用 `go get github.com/unitedrhino/video/h265/transcode@v0.3.0`，自动选择硬件用 `go get github.com/unitedrhino/video/h265/rkmpp@v0.3.0` 或 `go get github.com/unitedrhino/video/h265/vaapi@v0.3.0`。在代码中导入所需的包后，运行 `go mod tidy`。
+使用 Go 1.27.4 或更高版本，在自己的项目里按[包路径](#能力矩阵)安装。纯 Go 转码用 `go get github.com/unitedrhino/video/h265/transcode@v0.3.0`，自动选择硬件用 `go get github.com/unitedrhino/video/h265/rkmpp@v0.3.0` 或 `go get github.com/unitedrhino/video/h265/vaapi@v0.3.0`。在代码中导入所需的包后，运行 `go mod tidy`。
 
 想先看转码结果，可以在本仓库根目录运行下面的[短文件示例](examples/transcode/main.go)。它用纯 Go 按 NAL 边界流式读取输入并即时写出 1280×720 的 H.264 裸流，长文件也不会在内存中累积整段输入或输出。
 
@@ -287,6 +288,7 @@ if tc.FallbackReason != nil {
 |---|---|---|
 | [`h264/h264enc`](h264/h264enc) | 8 位 YUV420，Baseline/CAVLC 或 Main/CABAC | 支持码率控制和固定行分片。`SliceCount` 设为 `2` 或 `4` 可并行编码。直播建议设置正数 `GOP`，以便中途加入的客户端等到下一帧 IDR |
 | [`h264/h264dec`](h264/h264dec) | Baseline/CAVLC 的 I/P 帧，输出 8 位 YUV420 | 同一路流复用 `StorageT`。需保留画面时，在解码下一幅图像前复制像素数据 |
+| [`snapshot`](snapshot) | H.264 Annex-B（Baseline/Main/High、8 位 4:2:0、逐行）→ JPEG | `DecodeH264JPEG` 单帧关键帧截图；`H264Decoder` 连续解码并输出显示顺序 JPEG。`Options` 控制 JPEG 质量、最大宽高、单帧宏块数和字节上限 |
 | [`h265/hevc`](h265/hevc) 解码 | 8–16 位，4:2:0、4:2:2、4:4:4 或单色。支持 B 帧、PCM、无损、缩放列表和部分范围扩展 | 支持 tiles 和波前并行。按显示顺序使用图像，读完后调用 `Picture.Release` |
 | [`h265/hevc`](h265/hevc) 编码 | 8–12 位，帧内 IDR，支持去块滤波、SAO、波前并行和 PCM 无损 | 高于 8 位时使用 `Y16`、`Cb16`、`Cr16` 平面。启用 `Lossless` 时忽略 `QP` |
 | [`h265/heic`](h265/heic) | HEVC 编码的 HEIF 图片和序列，支持透明通道、网格分块和色彩信息 | `DecodeConfig` 仅读尺寸和颜色模型，`DecodeThumbnail` 读取内嵌缩略图。静态图片编码支持 8–12 位 |
@@ -315,11 +317,12 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 - `h265/hevc/testdata` 内置 JCT-VC 一致性套件与回归流，`h265/heic/testdata` 内置 HEIC 解码素材；测试不依赖外网。
 - 与 FFmpeg/dec265 的交叉仲裁测试在工具可用时自动执行，缺失时跳过；`rkmpp` 与 `vaapi` 硬件测试默认跳过。
 - `h264enc`/`h265/transcode` 的码流确定性、并行 slice 一致性、独立解码回环、Tag/Meta 与异步收割均有回归覆盖。
-- 基准测试标称使用 Go 1.27.5 工具链（库 `go.mod` 仍为 go1.25.0）；构建与测试全程 `CGO_ENABLED=0`。
+- 基准测试标称使用 Go 1.27.5 工具链（库 `go.mod` 为 go1.27.4）；构建与测试全程 `CGO_ENABLED=0`。
 
 ## 已知限制
 
 - **`h264dec`**：仅 Baseline/CAVLC、I/P 帧，不支持 CABAC、B 帧、Main/High、SVC；帧边缘极端分数 MV 超出安全余量时可能产生边缘像素差异。
+- **`snapshot`**：H.264 解码仅支持 8 位 4:2:0 逐行、Baseline/Main/High，场编码/MBAFF、10 位和其他色度格式会返回错误；不做输入色彩范围转换，等比缩小使用最近邻采样；不解析 RTP/容器，也不具备 FFmpeg 对异常流的广泛容错能力。
 - **`h264enc`**：仅 I/P 帧，不含 B 帧、High profile、SVC；`CABAC` 为 Main profile 可选路径。
 - **`hevc` 编码器**：仅 intra-only IDR，不做帧间预测；高位深/色度组合的已知上游限制见 `h265/doc.go`。
 - **`rkmpp`** 的硬件实测范围为 Linux ARM64、RK3576、MPP 1.3.9、1080p30、8-bit 4:2:0、固定 QP。系统须提供 MPP 共享库（如 `librockchip_mpp.so.1`）并允许访问 `/dev/mpp_service` 等设备节点。其他 RK 型号、4K、10-bit、4:2:2/4:4:4 和动态分辨率均不在支持范围内。原生库崩溃或永久阻塞无法在进程内自动恢复。
@@ -333,6 +336,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 go build ./...
 - [gen2brain/h265](https://github.com/gen2brain/h265)（MIT）— `h265/hevc`、`h265/heic` 上游实现；解码器源自 [rust_h265](https://github.com/roticv/rust_h265) 与 [oxideav-h265](https://github.com/OxideAV/oxideav-h265) 的纯 Go 移植
 - [lieff/minih264](https://github.com/lieff/minih264)（CC0）— `h264/h264enc` 基础实现
 - [oneam/h264bsd](https://github.com/oneam/h264bsd) / AOSP（Apache-2.0）— `h264/h264dec` 基础实现
+- [go-avkit/h264](https://github.com/go-avkit/h264)（BSD-3-Clause；解码核心来自 [oops1/go.264](https://github.com/oops1/go.264) v1.12.0，BSD-2-Clause）及其依赖 [go-avkit/bitstream](https://github.com/go-avkit/bitstream)、[go-videodsp/kernels](https://github.com/go-videodsp/kernels)（BSD-3-Clause）— `snapshot` H.264 解码
 - [shibukawa/hwmediacodec](https://github.com/shibukawa/hwmediacodec)（Apache-2.0，源码裁剪，见 [NOTICE](h265/vaapi/NOTICE.md)）— `h265/vaapi` VA-API 引擎基础
 - Rockchip MPP、libva/libva-drm — 硬件转码运行时动态库（不在本仓库分发）
 
