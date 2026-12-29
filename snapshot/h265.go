@@ -33,6 +33,7 @@ type H265Decoder struct {
 	pending      []byte              // 尚未遇到下一个起始码的末尾 Annex-B 数据。
 	closed       bool                // Close 之后拒绝继续解码。
 	softwareOnly bool                // 显式选择的软件模式跨 Reset 保持。
+	filter       func() bool         // 软硬件在相同的显示顺序上选择画面。
 	au           hevcAccessUnit      // 硬解需要跨 Decode 调用保留尚未完整的访问单元。
 }
 
@@ -52,6 +53,15 @@ func NewH265Decoder(opts Options) *H265Decoder {
 func NewH265SoftwareDecoder(opts Options) *H265Decoder {
 	opts = normalizeOptions(opts)
 	return &H265Decoder{opts: opts, decoder: newHEVCDecoder(opts), softwareOnly: true}
+}
+
+// SetFrameFilter 设置连续解码的选帧函数。Decode 和 Flush 按显示顺序逐帧调用，
+// 返回 false 时保留解码参考链并跳过 JPEG 编码。nil 表示全选，Reset 保留设置。
+// 回调在解码锁内执行，不能调用同一解码器的方法。
+func (d *H265Decoder) SetFrameFilter(keep func() bool) {
+	d.mu.Lock()
+	d.filter = keep
+	d.mu.Unlock()
 }
 
 // HardwareBackend 返回当前选中的硬件后端名称；空字符串表示正在使用纯 Go 回退。
@@ -345,6 +355,9 @@ func (d *H265Decoder) encodeHardwareImages(images []*image.YCbCr) ([][]byte, err
 		if d.opts.MaxFrameMBs > 0 && img.Rect.Dx()*img.Rect.Dy() > d.opts.MaxFrameMBs*256 {
 			return nil, ErrLimit
 		}
+		if d.filter != nil && !d.filter() {
+			continue
+		}
 		encoded, err := encodeYCbCr(img, d.opts)
 		if err != nil {
 			return nil, err
@@ -361,6 +374,10 @@ func (d *H265Decoder) encodePictures(pics []*hevc.Picture) ([][]byte, error) {
 	}
 	out := make([][]byte, 0, len(pics))
 	for index, pic := range pics {
+		if d.filter != nil && !d.filter() {
+			pic.Release()
+			continue
+		}
 		img, err := pictureToYCbCr(pic)
 		if err != nil {
 			for _, rest := range pics[index:] {

@@ -43,12 +43,22 @@ type H264Decoder struct {
 	mu      sync.Mutex          // 串行保护底层解码器，底层 decoder 不可并发访问。
 	decoder *avcdecoder.Decoder // go-avkit 纯 Go H.264 解码器。
 	opts    Options             // 归一化后的输出选项。
+	filter  func() bool         // 在显示顺序确定后选择需要编码的画面。
 }
 
 // NewH264Decoder 创建 H.264 截图解码器，自动归一化默认质量。
 func NewH264Decoder(opts Options) *H264Decoder {
 	opts = normalizeOptions(opts)
 	return &H264Decoder{decoder: avcdecoder.New(avcdecoder.Limits{MaxFrameMBs: opts.MaxFrameMBs}), opts: opts}
+}
+
+// SetFrameFilter 设置连续解码的选帧函数。Decode 和 Flush 按显示顺序逐帧调用，
+// 返回 false 时保留解码参考链并跳过 JPEG 编码。nil 表示全选，Reset 保留设置。
+// 回调在解码锁内执行，不能调用同一解码器的方法。
+func (d *H264Decoder) SetFrameFilter(keep func() bool) {
+	d.mu.Lock()
+	d.filter = keep
+	d.mu.Unlock()
 }
 
 // Reset 丢弃当前参考帧与重排序缓冲，重新开始一条解码会话。
@@ -139,6 +149,9 @@ func (d *H264Decoder) encodeFrames(frames []*avcdecoder.Frame) ([][]byte, error)
 	}
 	out := make([][]byte, 0, len(frames))
 	for _, frame := range frames {
+		if d.filter != nil && !d.filter() {
+			continue
+		}
 		encoded, err := d.encodeFrame(frame)
 		if err != nil {
 			return nil, err
