@@ -1,4 +1,18 @@
+// 文件说明：HEVC 帧间预测的亮度与色度插值及运动补偿内核选择。
 package hevc
+
+import "runtime"
+
+// mcTapWidth4 标记滤波内核是否支持四列尾块。ARM64 NEON 每轮固定读写八列。
+const mcTapWidth4 = runtime.GOARCH != "arm64"
+
+// mcCopyWidthOK 仅允许整行能由当前架构的复制内核完整处理的宽度。
+func mcCopyWidthOK(w int) bool {
+	if runtime.GOARCH == "arm64" {
+		return w%8 == 0
+	}
+	return w%4 == 0
+}
 
 // Table 8-11.
 // lumaFilter16 is the same table at the width the kernels multiply in.
@@ -87,10 +101,9 @@ func mcLuma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, picH,
 		x, y = -ox, -oy
 	}
 
-	// The kernels cover eight-bit samples at widths of four they can step
-	// through; anything else falls to the loops below.
+	// 仅在汇编能够整行处理时使用，四列尾块在八列内核上走标量路径。
 	asm := mcTapAsm
-	if bitDepth != 8 || w%4 != 0 {
+	if bitDepth != 8 || w%4 != 0 || (!mcTapWidth4 && w%8 != 0) {
 		asm = nil
 	}
 
@@ -102,7 +115,7 @@ func mcLuma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, picH,
 	// 行基指针直接索引的标量回退：w 非 4 倍数或非 8 位时执行。
 	switch {
 	case xFrac == 0 && yFrac == 0:
-		if p8 != nil && w%4 == 0 && mcCopyAsm != nil {
+		if p8 != nil && mcCopyWidthOK(w) && mcCopyAsm != nil {
 			mcCopyAsm(dst, dstStride, p8[y*srcStride+x:], srcStride, w, h, shift3)
 
 			return
@@ -255,13 +268,13 @@ func mcChroma[P pixel](dst []int16, dstStride int, src []P, srcStride, picW, pic
 	p8, _ := any(src).([]uint8)
 
 	asm := mcTapAsm
-	if bitDepth != 8 || w%4 != 0 || p8 == nil {
+	if bitDepth != 8 || w%4 != 0 || (!mcTapWidth4 && w%8 != 0) || p8 == nil {
 		asm = nil
 	}
 
 	switch {
 	case xFrac == 0 && yFrac == 0:
-		if p8 != nil && w%4 == 0 && bitDepth == 8 && mcCopyAsm != nil {
+		if p8 != nil && mcCopyWidthOK(w) && bitDepth == 8 && mcCopyAsm != nil {
 			mcCopyAsm(dst, dstStride, p8[y*srcStride+x:], srcStride, w, h, shift3)
 
 			return
