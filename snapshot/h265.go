@@ -32,6 +32,8 @@ type H265Decoder struct {
 	opts         Options             // 归一化后的输出选项。
 	pending      []byte              // 尚未遇到下一个起始码的末尾 Annex-B 数据。
 	closed       bool                // Close 之后拒绝继续解码。
+	softwareOnly bool                // 显式选择的软件模式跨 Reset 保持。
+	au           hevcAccessUnit      // 硬解需要跨 Decode 调用保留尚未完整的访问单元。
 }
 
 // NewH265Decoder 创建 H.265 截图解码器，自动尝试 MPP/VA-API 硬件加速并回退纯 Go。
@@ -49,7 +51,7 @@ func NewH265Decoder(opts Options) *H265Decoder {
 // 硬件解码不支持当前码流时，调用方可在新的随机访问帧处改用本构造函数。
 func NewH265SoftwareDecoder(opts Options) *H265Decoder {
 	opts = normalizeOptions(opts)
-	return &H265Decoder{opts: opts, decoder: newHEVCDecoder(opts)}
+	return &H265Decoder{opts: opts, decoder: newHEVCDecoder(opts), softwareOnly: true}
 }
 
 // HardwareBackend 返回当前选中的硬件后端名称；空字符串表示正在使用纯 Go 回退。
@@ -114,8 +116,11 @@ func (d *H265Decoder) Reset() {
 	}
 	d.fallbackErr = nil
 	d.pending = nil
+	d.au = hevcAccessUnit{}
 	d.closed = false
-	d.initHardwareLocked()
+	if !d.softwareOnly {
+		d.initHardwareLocked()
+	}
 	if d.hardware == nil {
 		d.decoder = newHEVCDecoder(d.opts)
 	}
@@ -132,6 +137,8 @@ func (d *H265Decoder) Close() error {
 		return nil
 	}
 	d.closed = true
+	d.pending = nil
+	d.au = hevcAccessUnit{}
 	if d.hardware != nil {
 		err := d.hardware.Close()
 		d.hardware = nil
@@ -177,6 +184,11 @@ func (d *H265Decoder) Flush() ([][]byte, error) {
 	}
 	var tail [][]byte
 	if d.hardware != nil {
+		last, sendErr := d.sendHardwareAU()
+		if sendErr != nil {
+			return nil, sendErr
+		}
+		images = append(images, last...)
 		pics, flushErr := d.hardware.Flush()
 		if flushErr != nil {
 			return nil, fmt.Errorf("snapshot: h265 %s flush: %w", d.hardwareName, flushErr)
@@ -242,16 +254,17 @@ func newHEVCDecoder(opts Options) hevc.Decoder {
 func (d *H265Decoder) decodeNALs(nals []hevc.NALUnit) ([][]byte, error) {
 	if d.hardware != nil {
 		var images [][]byte
-		for _, au := range groupHEVCAccessUnits(nals) {
-			pics, err := d.hardware.Decode(au)
-			if err != nil {
-				return nil, fmt.Errorf("snapshot: h265 %s decode: %w", d.hardwareName, err)
+		for _, nal := range nals {
+			if d.au.hasVCL && startsHEVCPicture(nal) {
+				encoded, err := d.sendHardwareAU()
+				if err != nil {
+					return nil, err
+				}
+				images = append(images, encoded...)
 			}
-			encoded, err := d.encodeHardwareImages(pics)
-			if err != nil {
+			if err := d.au.add(nal); err != nil {
 				return nil, err
 			}
-			images = append(images, encoded...)
 		}
 		return images, nil
 	}
@@ -270,34 +283,53 @@ func (d *H265Decoder) decodeNALs(nals []hevc.NALUnit) ([][]byte, error) {
 	return images, nil
 }
 
-// groupHEVCAccessUnits 将连续 NAL 按访问单元分组；参数集/AUD/EOS 和首个 VCL slice 作为新 AU 边界。
-// 硬件解码器每次只接收一个完整访问单元。
-func groupHEVCAccessUnits(nals []hevc.NALUnit) [][]hevc.NALUnit {
-	var groups [][]hevc.NALUnit
-	var current []hevc.NALUnit
-	hasVCL := false
-	flush := func() {
-		if len(current) > 0 {
-			groups = append(groups, current)
-			current = nil
-			hasVCL = false
-		}
+// hevcAccessUnit 缓存一个硬件解码访问单元，调用边界可能落在同一图像的两个切片之间。
+type hevcAccessUnit struct {
+	nals   []hevc.NALUnit // 包含前缀参数集、图像切片及后缀信息。
+	hasVCL bool           // 已收到本图像的首个切片。
+	size   int            // 累计 Annex-B 字节数，防止连续前缀或切片无限堆积。
+}
+
+// startsHEVCPicture 判断已有图像后的 NAL 是否属于下一个访问单元。
+// 后缀 SEI、EOS、EOB 留在前一幅图像，非首切片不能单独提交。
+func startsHEVCPicture(nal hevc.NALUnit) bool {
+	switch nal.Type {
+	case hevc.NALVPS, hevc.NALSPS, hevc.NALPPS, hevc.NALAUD, hevc.NALPrefixSEI:
+		return true
 	}
-	for _, nal := range nals {
-		if hasVCL && (nal.Type == hevc.NALVPS || nal.Type == hevc.NALSPS || nal.Type == hevc.NALPPS ||
-			nal.Type == hevc.NALAUD || nal.Type == hevc.NALEOS || nal.Type == hevc.NALEOB) {
-			flush()
-		}
-		if nal.Type.IsVCL() && len(nal.RBSP) > 0 && nal.RBSP[0]&0x80 != 0 && hasVCL {
-			flush()
-		}
-		current = append(current, nal)
-		if nal.Type.IsVCL() {
-			hasVCL = true
-		}
+	return nal.Type.IsVCL() && len(nal.RBSP) > 0 && nal.RBSP[0]&0x80 != 0
+}
+
+// add 按码流顺序保留 NAL，拒绝缺失首切片的图像及超过硬件队列预算的输入。
+func (a *hevcAccessUnit) add(nal hevc.NALUnit) error {
+	// 两种后端共用较小的 MPP 单包上限，另行限制极多小 NAL 的元数据。
+	const maxBytes, maxNALs = 32 << 20, 4096
+	a.size += 6 + len(nal.RBSP) + len(nal.EPB)
+	if a.size > maxBytes || len(a.nals) >= maxNALs {
+		return ErrLimit
 	}
-	flush()
-	return groups
+	if nal.Type.IsVCL() {
+		if len(nal.RBSP) == 0 || (!a.hasVCL && !startsHEVCPicture(nal)) {
+			return ErrInvalid
+		}
+		a.hasVCL = true
+	}
+	a.nals = append(a.nals, nal)
+	return nil
+}
+
+// sendHardwareAU 在下一幅图像到来或流结束时提交完整图像，单独的参数集不产生帧。
+func (d *H265Decoder) sendHardwareAU() ([][]byte, error) {
+	au := d.au
+	d.au = hevcAccessUnit{}
+	if !au.hasVCL {
+		return nil, nil
+	}
+	pics, err := d.hardware.Decode(au.nals)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot: h265 %s decode: %w", d.hardwareName, err)
+	}
+	return d.encodeHardwareImages(pics)
 }
 
 // encodeHardwareImages 校验硬件输出尺寸并按 Options 编码为 JPEG。

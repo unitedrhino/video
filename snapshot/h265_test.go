@@ -4,7 +4,9 @@ package snapshot
 
 import (
 	"errors"
+	"image"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/unitedrhino/video/h265/hevc"
@@ -79,6 +81,7 @@ func TestH265DecoderChunkedContinuous(t *testing.T) {
 	bright := encodeHEVCFrame(t, width, height, 210)
 	stream := append(append([]byte(nil), dark...), bright...)
 	decoder := NewH265Decoder(Options{Quality: 85})
+	defer decoder.Close()
 	var images [][]byte
 	for offset := 0; offset < len(stream); offset += 7 {
 		end := min(offset+7, len(stream))
@@ -126,6 +129,10 @@ func TestH265DecoderBackendInfo(t *testing.T) {
 	software := NewH265SoftwareDecoder(Options{})
 	if software.HardwareBackend() != "" || software.FallbackReason() != nil {
 		t.Fatal("强制软件解码器不应报告硬件后端或回退原因")
+	}
+	software.Reset()
+	if software.HardwareBackend() != "" || software.FallbackReason() != nil {
+		t.Fatal("强制软件解码器 Reset 后不应重新探测硬件")
 	}
 	_ = software.Close()
 	decoder := NewH265Decoder(Options{})
@@ -234,23 +241,47 @@ func TestDecodeH265ChromaAndDepth(t *testing.T) {
 	})
 }
 
-// TestGroupHEVCAccessUnits 验证多帧 NAL 流按参数集和首 slice 标志拆分为独立访问单元。
+// recordingDecoder 仅记录交给驱动的原始访问单元，无设备时也能验证分包。
+type recordingDecoder struct{ calls [][]byte }
+
+// Decode 保存一次提交中的全部 NAL，不模拟像素输出。
+func (r *recordingDecoder) Decode(nals []hevc.NALUnit) ([]*image.YCbCr, error) {
+	r.calls = append(r.calls, hevc.MarshalAnnexB(nals))
+	return nil, nil
+}
+
+// Flush 没有延迟图片。
+func (*recordingDecoder) Flush() ([]*image.YCbCr, error) { return nil, nil }
+
+// Close 无须释放原生句柄。
+func (*recordingDecoder) Close() error { return nil }
+
+// TestGroupHEVCAccessUnits 验证参数集、多切片、前后缀跨任意分块仍按图像提交。
 func TestGroupHEVCAccessUnits(t *testing.T) {
-	// 两个最小访问单元：VPS/SPS/PPS + 首 slice，随后同帧第二 slice 与下一帧首 slice。
-	firstSlice := hevc.NALUnit{Type: hevc.NALIdrWRadl, RBSP: []byte{0x80}}
-	secondSlice := hevc.NALUnit{Type: hevc.NALIdrWRadl, RBSP: []byte{0x00}}
-	secondFrame := hevc.NALUnit{Type: hevc.NALTrailR, RBSP: []byte{0x80}}
-	nals := []hevc.NALUnit{
+	first := hevc.MarshalAnnexB([]hevc.NALUnit{
 		{Type: hevc.NALVPS}, {Type: hevc.NALSPS}, {Type: hevc.NALPPS},
-		firstSlice, secondSlice,
-		secondFrame,
-	}
-	groups := groupHEVCAccessUnits(nals)
-	if len(groups) != 2 {
-		t.Fatalf("访问单元=%d，期望 2", len(groups))
-	}
-	if len(groups[0]) != 5 || len(groups[1]) != 1 {
-		t.Fatalf("分组大小=%d/%d，期望 5/1", len(groups[0]), len(groups[1]))
+		{Type: hevc.NALIdrWRadl, RBSP: []byte{0x80}}, {Type: hevc.NALIdrWRadl, RBSP: []byte{0x40}},
+		{Type: hevc.NALSuffixSEI, RBSP: []byte{0x80}},
+	})
+	second := hevc.MarshalAnnexB([]hevc.NALUnit{
+		{Type: hevc.NALPrefixSEI, RBSP: []byte{0x80}}, {Type: hevc.NALTrailR, RBSP: []byte{0x80}},
+		{Type: hevc.NALTrailR, RBSP: []byte{0x40}},
+	})
+	stream := slices.Concat(first, second)
+	for step := 1; step <= len(stream); step++ {
+		r := &recordingDecoder{}
+		d := &H265Decoder{hardware: r}
+		for i := 0; i < len(stream); i += step {
+			if _, err := d.Decode(stream[i:min(i+step, len(stream))]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := d.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.calls) != 2 || !slices.Equal(r.calls[0], first) || !slices.Equal(r.calls[1], second) {
+			t.Fatalf("分块 %d 字节时访问单元出错：%x", step, r.calls)
+		}
 	}
 }
 
@@ -261,6 +292,7 @@ func TestDecodeH265RealWorldStream(t *testing.T) {
 		t.Fatalf("读取真实 H.265 素材失败: %v", err)
 	}
 	decoder := NewH265Decoder(Options{Quality: 80})
+	defer decoder.Close()
 	images, err := decoder.Decode(data)
 	if err != nil {
 		t.Fatalf("真实 H.265 解码失败: %v", err)

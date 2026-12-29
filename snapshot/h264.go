@@ -19,7 +19,7 @@ var (
 	ErrInvalid = errors.New("snapshot: invalid input")
 	// ErrNoFrame 表示单帧截图未得到可输出的图像。
 	ErrNoFrame = errors.New("snapshot: no decoded frame")
-	// ErrLimit 表示编码后的 JPEG 字节数超过 MaxBytes。
+	// ErrLimit 表示 JPEG 字节数、硬件帧尺寸或硬件访问单元超出资源上限。
 	ErrLimit = errors.New("snapshot: output limit exceeded")
 )
 
