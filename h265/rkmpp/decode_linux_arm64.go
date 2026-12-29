@@ -1,6 +1,6 @@
 //go:build linux && arm64
 
-// 文件说明：Linux ARM64 MPP HEVC 硬件解码实现，复用现有 MPP ABI 并将 NV12 帧复制为 YCbCr420。
+// 文件说明：Linux ARM64 MPP HEVC/H.264 硬件解码实现，复用现有 MPP ABI 并将 NV12 帧复制为 YCbCr420。
 
 package rkmpp
 
@@ -32,8 +32,18 @@ type h265DecodeBackendLinux struct {
 
 // newH265DecodeBackend 加载并打开 MPP HEVC 解码会话；只在还没有编码器时初始化。
 func newH265DecodeBackend() (h265DecodeBackend, error) {
+	return newDecodeBackend(mppCodingHEVC)
+}
+
+// newH264DecodeBackend 创建 H.264 MPP 解码会话。
+func newH264DecodeBackend() (h264DecodeBackend, error) {
+	return newDecodeBackend(mppCodingAVC)
+}
+
+// newDecodeBackend 按编码格式创建共享 NV12 解码后端。
+func newDecodeBackend(coding int32) (*h265DecodeBackendLinux, error) {
 	base := &nativeBackend{}
-	if err := base.openDecoder(); err != nil {
+	if err := base.openDecoderFor(coding); err != nil {
 		if base.dec != 0 && base.decAPI.reset != nil {
 			_ = base.decAPI.reset(base.dec)
 		}
@@ -45,23 +55,72 @@ func newH265DecodeBackend() (h265DecodeBackend, error) {
 	return &h265DecodeBackendLinux{base: base, inputs: make(map[int64]inputBuffer)}, nil
 }
 
-// decode 提交一个访问单元并同步收割当前全部显示顺序输出。
+// openDecoderFor 按编码格式初始化 MPP 解码会话，不改变转码器的 HEVC 初始化路径。
+func (b *nativeBackend) openDecoderFor(coding int32) error {
+	if b.dec != 0 {
+		return nil
+	}
+	if err := b.load(); err != nil {
+		return err
+	}
+	if r := b.sym.check(mppCtxDec, coding); r != mppOK {
+		return fmt.Errorf("%w: decoder check coding=%d: %d", ErrUnsupported, coding, r)
+	}
+	var table *mppAPI
+	if r := b.sym.create(&b.dec, &table); r != mppOK || b.dec == 0 {
+		return fmt.Errorf("mpp_create decoder: %d", r)
+	}
+	api, err := apiFromTable(table)
+	if err != nil {
+		return err
+	}
+	b.decAPI = api
+	if r := b.sym.init(b.dec, mppCtxDec, coding); r != mppOK {
+		return fmt.Errorf("mpp_init decoder coding=%d: %d", coding, r)
+	}
+	return b.setOutputTimeout(b.decAPI, b.dec, 0)
+}
+
+// decode 提交一个 HEVC 访问单元并同步收割当前全部显示顺序输出。
 func (b *h265DecodeBackendLinux) decode(nals []hevc.NALUnit) ([]*image.YCbCr, error) {
+	if len(nals) == 0 {
+		return b.decodeData(nil, "HEVC")
+	}
+	return b.decodeData(hevc.MarshalAnnexB(nals), "HEVC")
+}
+
+// decodeAnnexB 提交一个完整 Annex-B H.264 访问单元。
+func (b *h265DecodeBackendLinux) decodeAnnexB(data []byte) ([]*image.YCbCr, error) {
+	if len(data) > mppMaxAccessUnitBytes {
+		return nil, fmt.Errorf("rkmpp: H.264 access unit exceeds %d bytes", mppMaxAccessUnitBytes)
+	}
+	if len(data) != 0 {
+		nals := splitH264NAL(data)
+		if len(nals) == 0 || (len(data) < 3 || data[0] != 0 || data[1] != 0 || (data[2] != 1 && (len(data) < 4 || data[2] != 0 || data[3] != 1))) {
+			return nil, errors.New("rkmpp: invalid H.264 Annex-B access unit")
+		}
+		for _, nal := range nals {
+			if nal[0]&0x80 != 0 || nal[0]&0x1f == 0 {
+				return nil, errors.New("rkmpp: invalid H.264 NAL header")
+			}
+		}
+	}
+	return b.decodeData(data, "H.264")
+}
+
+// decodeData 提交一个 Annex-B 访问单元并同步收割当前全部显示顺序输出。
+func (b *h265DecodeBackendLinux) decodeData(data []byte, codec string) ([]*image.YCbCr, error) {
 	if b.closed || b.flushed {
 		return nil, ErrClosed
 	}
 	if b.base.firstErr != nil {
 		return nil, b.base.firstErr
 	}
-	if len(nals) == 0 {
+	if len(data) == 0 {
 		return nil, nil
 	}
-	data := hevc.MarshalAnnexB(nals)
-	if len(data) == 0 {
-		return nil, errors.New("rkmpp: invalid empty HEVC access unit")
-	}
 	if len(data) > mppMaxAccessUnitBytes {
-		return nil, fmt.Errorf("rkmpp: HEVC access unit exceeds %d bytes", mppMaxAccessUnitBytes)
+		return nil, fmt.Errorf("rkmpp: %s access unit exceeds %d bytes", codec, mppMaxAccessUnitBytes)
 	}
 	ptr := b.base.sym.malloc(uintptr(len(data)))
 	if ptr == nil {

@@ -437,31 +437,7 @@ func (b *nativeBackend) fail(err error) error {
 
 // openDecoder 加载 MPP 并创建 HEVC 解码上下文及 CPU 可读的输入缓冲组。
 func (b *nativeBackend) openDecoder() error {
-	if b.dec != 0 {
-		return nil
-	}
-	if err := b.load(); err != nil {
-		return err
-	}
-	if r := b.sym.check(mppCtxDec, mppCodingHEVC); r != mppOK {
-		return fmt.Errorf("%w: HEVC decoder check=%d", ErrUnsupported, r)
-	}
-	var table *mppAPI
-	if r := b.sym.create(&b.dec, &table); r != mppOK || b.dec == 0 {
-		return fmt.Errorf("mpp_create decoder: %d", r)
-	}
-	api, err := apiFromTable(table)
-	if err != nil {
-		return err
-	}
-	b.decAPI = api
-	if r := b.sym.init(b.dec, mppCtxDec, mppCodingHEVC); r != mppOK {
-		return fmt.Errorf("mpp_init HEVC decoder: %d", r)
-	}
-	if err = b.setOutputTimeout(b.decAPI, b.dec, 0); err != nil {
-		return err
-	}
-	return nil
+	return b.openDecoderFor(mppCodingHEVC)
 }
 
 // openEncoder 配置 H.264 Main、FIXQP、30fps、GOP、NV12 及每 IDR 参数集。

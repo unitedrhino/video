@@ -106,7 +106,21 @@ func DecodeH264JPEG(annexB []byte, opts Options) ([]byte, error) {
 	if len(annexB) == 0 {
 		return nil, ErrInvalid
 	}
-	d := NewH264Decoder(opts)
+	d := NewH264AccessUnitDecoder(opts)
+	defer d.Close()
+	frame, err := singleH264(d, annexB)
+	if err == nil || d.HardwareBackend() == "" || errors.Is(err, ErrLimit) {
+		return frame, err
+	}
+	// 单帧输入可完整重放，硬件拒绝该码流时用原有软件解码器重试。
+	return singleH264(NewH264Decoder(opts), annexB)
+}
+
+// singleH264 收齐单帧的解码及重排序输出，避免硬件延迟出图时误判为空。
+func singleH264(d interface {
+	Decode([]byte) ([][]byte, error)
+	Flush() ([][]byte, error)
+}, annexB []byte) ([]byte, error) {
 	images, err := d.Decode(annexB)
 	if err != nil {
 		return nil, err
